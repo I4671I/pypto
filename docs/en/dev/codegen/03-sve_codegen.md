@@ -57,9 +57,63 @@ files = sve_codegen.compile_to_files(VectorAdd, "build_output/vector_add")
 | `generate(program, target)` | Return `{relative_path: content}` for every InCore function |
 | `compile_to_files(program, output_dir, *, target, dump_passes)` | `lower` + `generate`, then write the files |
 
-The CPU backend accepts `@pl.program` InCore functions. `@pl.jit` entry
-functions are not supported yet, because they lower to an Orchestration function
-plus outlined kernels.
+The CPU backend accepts InCore functions and a single straight-line `@pl.jit`
+entry without hierarchy scopes or dependent kernels. Such an entry is treated
+as one InCore CPU kernel. Multi-function orchestration remains unsupported.
+
+## CPU Compilation and Execution
+
+`ir.compile(program, strategy=ir.OptimizationStrategy.CPUSVE)` returns a CPU
+callable. By default it uses `SVETargetConfig.native()` (`cc -O3 -march=native`)
+and builds a shared library in `kernels/sve/`. This also works on Arm hosts
+without SVE, such as the development Kunpeng 920; it does not provide SVE
+execution evidence on those hosts. `cpu_target=SVETargetConfig(...)` selects an
+explicit SVE target. Source-only cross compilation uses `compile_to_files` as
+before; creating an executable callable requires matching host capabilities.
+
+The callable accepts contiguous one-dimensional CPU `torch.float32` tensors.
+Passing every argument writes outputs in place and returns `None`. Omitting all
+`Out` parameters allocates them and returns the IR return values in declared
+order. Writable tensors must not overlap any other argument. Autograd tensors,
+wrong shapes, wrong devices, and wrong dtypes are rejected before native entry.
+
+For direct JIT execution, use `RunConfig(strategy=ir.OptimizationStrategy.CPUSVE)`:
+
+```python
+import torch
+from pypto import ir
+from pypto.runtime import RunConfig
+
+
+@pl.jit
+def vector_add_cpu(
+    a: pl.Tensor[[17], pl.FP32], b: pl.Tensor[[17], pl.FP32],
+    c: pl.Out[pl.Tensor[[17], pl.FP32]],
+) -> pl.Tensor[[17], pl.FP32]:
+    x = pl.tensor.slice(a, [17], [0])
+    y = pl.tensor.slice(b, [17], [0])
+    c = pl.tensor.assemble(c, pl.add(x, y), [0])
+    return c
+
+
+a, b, c = torch.randn(17), torch.randn(17), torch.empty(17)
+vector_add_cpu(a, b, c, config=RunConfig(strategy=ir.OptimizationStrategy.CPUSVE))
+assert torch.equal(c, a + b)
+```
+
+CPU JIT reuses in-process compiled objects with the shared specialization key
+(source and closure constants, shapes, dtypes, layouts, and compile options).
+Explicit output-directory and diagnostic requests compile afresh. CPU libraries
+bypass the Ascend disk artifact loader. Each build
+uses a unique shared-library pathname so reusing an output directory cannot
+reuse an older `dlopen` handle. The callable retains its library for its lifetime.
+The callable precomputes only immutable parameter descriptions and overlap
+check pairs. Tensor properties and current storage addresses are checked on
+every call, including when the same tensor object has been resized or rebound.
+`build.json` records the compiler invocation and output. Explicit SVE execution
+checks Linux HWCAP and the current thread's VL before dispatch. Streaming SME
+execution is not implemented. NPU platform, distributed execution, compile
+profiling, and PTOAS dumps are rejected for this CPU path.
 
 ## Lowering Rules
 
@@ -108,6 +162,9 @@ config records.
 | `interleave` | `False` | `interleave(enable)` instead of `interleave(disable)` in the pragma |
 | `streaming` | `False` | Mark kernels `__arm_streaming` (SME hook) |
 
+`SVETargetConfig.native()` sets `compiler="cc"`, `march="native"`, and
+`vector_bits=None`. It is intended for compiling and running on the same host.
+
 A binary built with a fixed `vector_bits` is only correct when the executing
 thread runs at exactly that vector length. Linux `prctl(PR_SVE_SET_VL)` can
 lower the length per thread for 128/256-bit experiments.
@@ -127,6 +184,7 @@ lower the length per thread for 128/256-bit experiments.
 | `n` | Tile length; the value to pass as the trailing `int64_t n` argument |
 | `compiler` / `flags` | Compiler driver and flags from `SVETargetConfig` |
 | `streaming` | Whether the kernel is `__arm_streaming` |
+| `return_indices` | Parameter indices aliased by the IR return values, in order |
 
 ## Current Limits
 

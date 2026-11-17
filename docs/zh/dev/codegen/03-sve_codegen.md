@@ -53,8 +53,53 @@ files = sve_codegen.compile_to_files(VectorAdd, "build_output/vector_add")
 | `generate(program, target)` | 为每个 InCore 函数返回 `{相对路径: 内容}` |
 | `compile_to_files(program, output_dir, *, target, dump_passes)` | 依次调用 `lower` 和 `generate`，再写出文件 |
 
-CPU 后端接受 `@pl.program` 中的 InCore 函数，暂不支持 `@pl.jit` 入口函数，因为后者会 lower 成一个
-Orchestration 函数加若干外提的内核。
+CPU 后端接受 InCore 函数，以及不含层级作用域和依赖内核的单个直线型 `@pl.jit` 入口。
+后者按一个 InCore CPU 内核处理。多函数编排暂不支持。
+
+## CPU 编译与执行
+
+`ir.compile(program, strategy=ir.OptimizationStrategy.CPUSVE)` 返回 CPU 可调用对象。
+默认使用 `SVETargetConfig.native()`（`cc -O3 -march=native`），在 `kernels/sve/` 生成动态库。
+这条路径也能在开发用鲲鹏 920 等不支持 SVE 的 Arm 主机上执行；这类执行结果只证明本机 CPU
+正确性。`cpu_target=SVETargetConfig(...)` 用于选择显式 SVE 目标。只生成交叉编译源文件时仍使用
+`compile_to_files`；生成可执行调用对象时要求本机支持相应目标。
+
+调用对象接受连续的一维 CPU `torch.float32` 张量。传入全部参数时原地写入输出并返回 `None`；
+省略全部 `Out` 参数时自动分配这些参数，并按 IR 返回值的顺序返回张量。可写张量不能与其他参数
+重叠。Autograd 张量及形状、设备、类型不符的参数会在进入原生代码前报错。
+
+直接调用 JIT 时使用 `RunConfig(strategy=ir.OptimizationStrategy.CPUSVE)`：
+
+```python
+import torch
+from pypto import ir
+from pypto.runtime import RunConfig
+
+
+@pl.jit
+def vector_add_cpu(
+    a: pl.Tensor[[17], pl.FP32], b: pl.Tensor[[17], pl.FP32],
+    c: pl.Out[pl.Tensor[[17], pl.FP32]],
+) -> pl.Tensor[[17], pl.FP32]:
+    x = pl.tensor.slice(a, [17], [0])
+    y = pl.tensor.slice(b, [17], [0])
+    c = pl.tensor.assemble(c, pl.add(x, y), [0])
+    return c
+
+
+a, b, c = torch.randn(17), torch.randn(17), torch.empty(17)
+vector_add_cpu(a, b, c, config=RunConfig(strategy=ir.OptimizationStrategy.CPUSVE))
+assert torch.equal(c, a + b)
+```
+
+CPU JIT 使用共享的专门化键复用进程内编译对象，键包含源码与闭包常量、形状、dtype、布局和编译选项。
+显式输出目录和诊断请求仍重新编译。CPU 动态库跳过昇腾磁盘产物加载器。
+每次构建使用独立的动态库路径，避免复用输出目录时
+`dlopen` 取到旧库；调用对象在其存活期间保留库句柄。调用对象只预计算固定的参数描述与重叠检查对，
+每次仍检查张量属性及当前存储地址，包括同一对象被调整形状或重新绑定存储的情况。
+`build.json` 保存编译命令和输出。
+显式 SVE 执行会在调用前检查 Linux HWCAP 和当前线程的 VL。流式 SME 执行尚未实现。
+CPU 路径拒绝 NPU 平台、分布式执行、编译性能分析及 PTOAS 转换记录选项。
 
 ## Lowering 规则
 
@@ -99,6 +144,9 @@ void vector_add_kernel(float* a, float* b, float* c, int64_t n) {
 | `interleave` | `False` | 为真时 pragma 使用 `interleave(enable)`，否则为 `interleave(disable)` |
 | `streaming` | `False` | 把内核标记为 `__arm_streaming`（SME 接口） |
 
+`SVETargetConfig.native()` 设置 `compiler="cc"`、`march="native"` 和 `vector_bits=None`，
+用于在同一主机上编译并执行。
+
 用固定 `vector_bits` 编译的程序，只有在执行线程的向量长度恰好等于该值时才正确。Linux 的
 `prctl(PR_SVE_SET_VL)` 可以按线程调低向量长度，用于 128/256 位实验。
 
@@ -116,6 +164,7 @@ void vector_add_kernel(float* a, float* b, float* c, int64_t n) {
 | `n` | Tile 长度，即末尾 `int64_t n` 参数应传入的值 |
 | `compiler` / `flags` | 来自 `SVETargetConfig` 的编译器和参数 |
 | `streaming` | 内核是否为 `__arm_streaming` |
+| `return_indices` | IR 返回值对应的参数下标，按返回顺序排列 |
 
 ## 当前限制
 

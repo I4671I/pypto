@@ -11,13 +11,20 @@
 
 import ctypes
 import json
+import platform
+import re
 import shutil
 import subprocess
 
 import numpy as np
 import pypto.language as pl
 import pytest
+import torch
+from pypto import CacheConfig, ir
 from pypto.ir import sve_codegen
+from pypto.ir.cpu_program import _check_execution_target
+from pypto.pypto_core import backend, passes
+from pypto.runtime import RunConfig
 
 
 def _vector_add(n: int):
@@ -248,6 +255,264 @@ def test_generated_kernel_is_bit_exact_on_host(tmp_path, n):
     # np.add with float32 operands rounds every element to float32, like C.
     expected = np.add(a, b, dtype=np.float32)
     assert np.array_equal(c.view(np.uint32), expected.view(np.uint32))
+
+
+@pytest.mark.parametrize("n", [1, 15, 16, 17, 1000])
+def test_cpu_compile_entry_executes_and_allocates_outputs(tmp_path, n):
+    assert not backend.is_backend_configured()
+    compiled = ir.compile(
+        _vector_add(n),
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    a, b = torch.randn(n), torch.randn(n)
+    c = torch.empty_like(a)
+    assert compiled(a, b, c) is None
+    assert torch.equal(c.view(torch.int32), (a + b).view(torch.int32))
+    assert torch.equal(compiled(a, b).view(torch.int32), c.view(torch.int32))
+    with torch.device("meta"):
+        output = compiled(a, b)
+    assert output.device.type == "cpu"
+    assert torch.equal(output, a + b)
+    assert list((tmp_path / "kernels/sve").glob("vector_add.*.so"))
+    assert not backend.is_backend_configured()
+
+
+def test_cpu_runtime_rejects_invalid_buffers(tmp_path):
+    compiled = ir.compile(
+        _vector_add(16),
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    a, b, c = (torch.randn(16) for _ in range(3))
+    with pytest.raises(ValueError, match="overlaps"):
+        compiled(a, b, a)
+    with pytest.raises(ValueError, match="float32"):
+        compiled(a.double(), b, c)
+    with pytest.raises(ValueError, match="contiguous"):
+        compiled(torch.randn(32)[::2], b, c)
+    with pytest.raises(ValueError, match="shape"):
+        compiled(a[:15], b, c)
+    with pytest.raises(ValueError, match="requires_grad"):
+        compiled(a.requires_grad_(), b, c)
+    with pytest.raises(TypeError, match="Expected"):
+        compiled(b)
+
+
+def test_cpu_runtime_rechecks_mutated_tensor_objects(tmp_path):
+    compiled = ir.compile(
+        _vector_add(16),
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    a, b, c = (torch.randn(16) for _ in range(3))
+    compiled(a, b, c)
+    a.resize_(15)
+    with pytest.raises(ValueError, match="shape"):
+        compiled(a, b, c)
+    a.resize_(16)
+    a.set_(torch.randn(32), 0, (16,), (2,))
+    with pytest.raises(ValueError, match="contiguous"):
+        compiled(a, b, c)
+    a.set_(c)
+    with pytest.raises(ValueError, match="overlaps"):
+        compiled(a, b, c)
+    # Valid storage replacement must use the new address, not a saved pointer.
+    replacement = torch.full((16,), 7.0)
+    a.set_(replacement)
+    compiled(a, b, c)
+    assert torch.equal(c, replacement + b)
+    a.requires_grad_()
+    with pytest.raises(ValueError, match="requires_grad"):
+        compiled(a, b, c)
+
+
+@pytest.mark.parametrize("entry_kind", ["incore", "orchestration"])
+def test_cpu_jit_compiles_and_executes(tmp_path, entry_kind):
+    decorator = pl.jit.incore if entry_kind == "incore" else pl.jit
+
+    @decorator
+    def vector_add(
+        a: pl.Tensor[[17], pl.FP32],
+        b: pl.Tensor[[17], pl.FP32],
+        c: pl.Out[pl.Tensor[[17], pl.FP32]],
+    ) -> pl.Tensor[[17], pl.FP32]:
+        x = pl.tensor.slice(a, [17], [0])
+        y = pl.tensor.slice(b, [17], [0])
+        c = pl.tensor.assemble(c, pl.add(x, y), [0])
+        return c
+
+    config = RunConfig(strategy=ir.OptimizationStrategy.CPUSVE, save_kernels_dir=str(tmp_path))
+    a, b, c = (torch.randn(17) for _ in range(3))
+    compiled = vector_add.compile(a, b, c, config=config)
+    compiled(a, b, c)
+    assert torch.equal(c, a + b)
+    c.zero_()
+    vector_add(a, b, c, config=config)
+    assert torch.equal(c, a + b)
+
+
+def test_cpu_jit_reuses_specialization_and_invalidates_closure(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    # The suite enables dumps and pass instruments globally. Ordinary cache
+    # reuse must be exercised without those intentional rebuild requests.
+    monkeypatch.delenv("PYPTO_PROG_BUILD_DIR", raising=False)
+    offset = 0
+
+    @pl.jit.incore
+    def window_add(
+        a: pl.Tensor[[17], pl.FP32],
+        b: pl.Tensor[[16], pl.FP32],
+        c: pl.Out[pl.Tensor[[16], pl.FP32]],
+    ) -> pl.Tensor[[16], pl.FP32]:
+        x = pl.tensor.slice(a, [16], [offset])
+        y = pl.tensor.slice(b, [16], [0])
+        c = pl.tensor.assemble(c, pl.add(x, y), [0])
+        return c
+
+    config = RunConfig(strategy=ir.OptimizationStrategy.CPUSVE)
+    a, b, c = torch.arange(17, dtype=torch.float32), torch.randn(16), torch.empty(16)
+    original = window_add._compile
+    builds = []
+
+    def counted(*args, **kwargs):
+        builds.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(window_add, "_compile", counted)
+    with passes.PassContext([]):
+        first = window_add.compile(a, b, c, config=config)
+        assert window_add.compile(a, b, c, config=config) is first
+        window_add(a, b, c, config=config)
+        assert len(builds) == 1
+        assert torch.equal(c, a[:16] + b)
+        offset = 1
+        second = window_add.compile(a, b, c, config=config)
+        assert second is not first
+        assert len(builds) == 2
+        second(a, b, c)
+        assert torch.equal(c, a[1:] + b)
+        disk_root = tmp_path / "unused-npu-cache"
+        disk_enabled = RunConfig(
+            strategy=ir.OptimizationStrategy.CPUSVE,
+            cache_config=CacheConfig(enabled=True, root=disk_root),
+        )
+        assert window_add.compile(a, b, c, config=disk_enabled) is second
+        assert not disk_root.exists()
+        forced = RunConfig(strategy=ir.OptimizationStrategy.CPUSVE, save_kernels_dir=str(tmp_path / "forced"))
+        rebuilt = window_add.compile(a, b, c, config=forced)
+        assert window_add.compile(a, b, c, config=forced) is not rebuilt
+        instrument = passes.CallbackInstrument(before_pass=lambda *_: None, name="CpuCacheDiagnostics")
+        with passes.PassContext([instrument]):
+            diagnostic = window_add.compile(a, b, c, config=config)
+            assert window_add.compile(a, b, c, config=config) is not diagnostic
+        assert window_add.compile(a, b, c, config=config) is second
+
+
+def test_cpu_recompilation_keeps_loaded_handles_independent(tmp_path):
+    @pl.program
+    class Subtract:
+        @pl.function(type=pl.FunctionType.InCore)
+        def vector_add(
+            self,
+            a: pl.Tensor[[16], pl.FP32],
+            b: pl.Tensor[[16], pl.FP32],
+            c: pl.Out[pl.Tensor[[16], pl.FP32]],
+        ) -> pl.Tensor[[16], pl.FP32]:
+            x = pl.tensor.slice(a, [16], [0])
+            y = pl.tensor.slice(b, [16], [0])
+            c = pl.tensor.assemble(c, pl.sub(x, y), [0])
+            return c
+
+    options = dict(strategy=ir.OptimizationStrategy.CPUSVE, output_dir=str(tmp_path), dump_passes=False)
+    add = ir.compile(_vector_add(16), **options)
+    subtract = ir.compile(Subtract, **options)
+    a, b = torch.randn(16), torch.randn(16)
+    assert torch.equal(add(a, b), a + b)
+    assert torch.equal(subtract(a, b), a - b)
+    assert torch.equal(add(a, b), a + b)
+
+
+def test_cpu_return_order_and_compiler_error(tmp_path):
+    @pl.program
+    class Pair:
+        @pl.function(type=pl.FunctionType.InCore)
+        def pair(
+            self,
+            a: pl.Tensor[[16], pl.FP32],
+            b: pl.Tensor[[16], pl.FP32],
+            c: pl.Out[pl.Tensor[[16], pl.FP32]],
+            d: pl.Out[pl.Tensor[[16], pl.FP32]],
+        ) -> tuple[pl.Tensor[[16], pl.FP32], pl.Tensor[[16], pl.FP32]]:
+            x = pl.tensor.slice(a, [16], [0])
+            y = pl.tensor.slice(b, [16], [0])
+            c = pl.tensor.assemble(c, pl.add(x, y), [0])
+            d = pl.tensor.assemble(d, pl.sub(x, y), [0])
+            return d, c
+
+    compiled = ir.compile(
+        Pair, strategy=ir.OptimizationStrategy.CPUSVE, output_dir=str(tmp_path), dump_passes=False
+    )
+    a, b = torch.randn(16), torch.randn(16)
+    difference, total = compiled(a, b)
+    assert torch.equal(difference, a - b)
+    assert torch.equal(total, a + b)
+    with pytest.raises(RuntimeError, match="was not found"):
+        ir.compile(
+            _vector_add(16),
+            strategy=ir.OptimizationStrategy.CPUSVE,
+            cpu_target=sve_codegen.SVETargetConfig(
+                compiler="missing-ktile-compiler", march="native", vector_bits=None
+            ),
+            output_dir=str(tmp_path),
+            dump_passes=False,
+        )
+
+
+@pytest.mark.skipif(platform.machine() != "aarch64", reason="Requires AArch64 GCC SVE code generation")
+def test_generated_kernel_compiles_to_sve_assembly(tmp_path):
+    files = sve_codegen.compile_to_files(_vector_add(1000), str(tmp_path))
+    assert "kernels/sve/vector_add.c" in files
+    assembly = tmp_path / "vector_add.s"
+    subprocess.run(
+        [
+            "gcc",
+            "-O3",
+            "-march=armv8.2-a+sve",
+            "-msve-vector-bits=512",
+            "-S",
+            str(tmp_path / "kernels/sve/vector_add.c"),
+            "-o",
+            str(assembly),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    source = assembly.read_text()
+    assert re.search(r"\bld1w\b", source)
+    assert re.search(r"\bst1w\b", source)
+    assert re.search(r"\bfadd\s+z", source)
+
+
+def test_cpu_runtime_rejects_sve_before_execution_on_unsupported_host(tmp_path, monkeypatch):
+    native = sve_codegen.SVETargetConfig.native()
+    assert native.vector_bits is None
+    assert native.march == "native"
+    _check_execution_target(native)
+    # Mock only the capability query; the other tests execute real compiled code.
+    monkeypatch.setattr("pypto.ir.cpu_program.platform.machine", lambda: "x86_64")
+    with pytest.raises(RuntimeError, match="Cannot execute"):
+        ir.compile(
+            _vector_add(16),
+            strategy=ir.OptimizationStrategy.CPUSVE,
+            cpu_target=sve_codegen.SVETargetConfig(),
+            output_dir=str(tmp_path),
+            dump_passes=False,
+        )
 
 
 if __name__ == "__main__":

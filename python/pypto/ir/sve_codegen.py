@@ -60,7 +60,8 @@ class SVETargetConfig:
 
     Attributes:
         vector_bits: Fixed SVE vector length, passed as ``-msve-vector-bits``.
-            The default 512 is the Kunpeng 920F hardware length. A fixed-length
+            The default 512 follows the project target configuration; verify
+            the actual thread length on the target machine. A fixed-length
             binary is only correct when the executing thread runs at exactly
             that length (``prctl(PR_SVE_SET_VL)`` can lower it). ``None`` emits
             vector-length-agnostic code.
@@ -83,6 +84,11 @@ class SVETargetConfig:
     opt_level: str = "-O3"
     interleave: bool = False
     streaming: bool = False
+
+    @classmethod
+    def native(cls) -> "SVETargetConfig":
+        """Build for the current CPU, including hosts without SVE."""
+        return cls(compiler="cc", march="native", vector_bits=None)
 
     def __post_init__(self) -> None:
         if self.vector_bits is not None and self.vector_bits not in _SVE_VECTOR_BITS:
@@ -175,6 +181,7 @@ class _KernelEmitter:
         self._store_offsets: dict[str, list[int]] = {}
         self._assignments: list[str] = []
         self._extent: int | None = None
+        self._returns: list[int] = []
 
     def _error(self, message: str) -> ValueError:
         return ValueError(f"SVE codegen in '{self._func.name}': {message}")
@@ -305,9 +312,9 @@ class _KernelEmitter:
     def _check_return(self, stmt: _ir_core.ReturnStmt) -> None:
         # Outputs are written in place, so a return only has to name them.
         for value in stmt.value:
-            is_output = isinstance(value, _ir_core.Var) and value.unique_id in self._tensor_aliases
-            if not is_output:
+            if not isinstance(value, _ir_core.Var) or value.unique_id not in self._tensor_aliases:
                 raise self._error(f"return value {value} is not an output tensor")
+            self._returns.append(self._tensor_aliases[value.unique_id])
 
     def _visit_body(self) -> None:
         body = self._func.body
@@ -374,6 +381,10 @@ class _KernelEmitter:
             "compiler": self._target.compiler,
             "flags": self._target.compile_flags(),
             "streaming": self._target.streaming,
+            "return_indices": [
+                next(i for i, p in enumerate(self._func.params) if p.unique_id == param_id)
+                for param_id in self._returns
+            ],
         }
 
 
@@ -409,6 +420,34 @@ def _cpu_pass_context() -> _passes.PassContext:
     )
 
 
+def _prepare_cpu_entry(program: _ir_core.Program) -> _ir_core.Program:
+    """Treat a single straight-line JIT entry as one CPU kernel.
+
+    CPU execution has no device orchestrator. Only a single unscheduled
+    Orchestration function can be reclassified; scopes, calls, and control flow
+    remain subject to the existing lowering and codegen rejection rules.
+    """
+    functions = list(program.functions.values())
+    if len(functions) != 1 or functions[0].func_type != _ir_core.FunctionType.Orchestration:
+        return program
+    func = functions[0]
+    # Legacy Orchestration functions are normalized by C++ to CHIP /
+    # Orchestrator even when the source specifies neither attribute.
+    if func.level not in (None, _ir_core.Level.CHIP) or func.role not in (None, _ir_core.Role.Orchestrator):
+        raise ValueError("CPU entry does not support hierarchy levels or orchestrator roles")
+    entry = _ir_core.Function(
+        func.name,
+        list(zip(func.params, func.param_directions)),
+        func.return_types,
+        func.body,
+        func.span,
+        type=_ir_core.FunctionType.InCore,
+        attrs=func.attrs,
+        ir_stage=func.ir_stage,
+    )
+    return _ir_core.Program([entry], program.name, program.span)
+
+
 def lower(
     program: _ir_core.Program,
     *,
@@ -427,7 +466,7 @@ def lower(
     """
     with _cpu_pass_context():
         pm = PassManager.get_strategy(OptimizationStrategy.CPUSVE)
-        return pm.run_passes(program, dump_ir=dump_passes, output_dir=passes_dump_dir)
+        return pm.run_passes(_prepare_cpu_entry(program), dump_ir=dump_passes, output_dir=passes_dump_dir)
 
 
 def generate(program: _ir_core.Program, target: SVETargetConfig | None = None) -> dict[str, str]:

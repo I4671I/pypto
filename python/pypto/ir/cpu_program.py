@@ -1,0 +1,202 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Compile and call the straight-line CPU kernels emitted by SVE codegen."""
+
+import ctypes
+import json
+import os
+import platform
+import subprocess
+import uuid
+from pathlib import Path
+from typing import Any
+
+from pypto.pypto_core import ir as _ir
+
+from . import sve_codegen
+from .pass_manager import PassDumpLevel
+
+
+def _check_execution_target(target: sve_codegen.SVETargetConfig) -> None:
+    """Reject unsupported instructions before entering a native function."""
+    if "+sve" not in target.march and "+sme" not in target.march:
+        if target.march != "native":
+            raise ValueError("Executable CPU targets must use march='native' or 'armv8.2-a+sve'")
+        return
+    if target.march != "armv8.2-a+sve" or target.streaming:
+        raise ValueError("CPU runtime supports non-streaming armv8.2-a+sve; other targets are source-only")
+    if platform.system() != "Linux" or platform.machine() not in ("aarch64", "arm64"):
+        raise RuntimeError(f"Cannot execute {target.march} on {platform.system()} {platform.machine()}")
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.getauxval.argtypes = [ctypes.c_ulong]
+    libc.getauxval.restype = ctypes.c_ulong
+    if not libc.getauxval(16) & (1 << 22):
+        raise RuntimeError("CPU runtime requires SVE, but Linux HWCAP reports no SVE support")
+    if target.vector_bits is not None:
+        vl = libc.prctl(51, 0, 0, 0, 0)  # PR_SVE_GET_VL, low 16 bits are bytes.
+        if vl < 0 or (vl & 0xFFFF) * 8 != target.vector_bits:
+            raise RuntimeError(f"SVE thread VL does not match compiled vector_bits={target.vector_bits}")
+
+
+class CPUCompiledProgram:
+    """An in-place CPU callable retaining its shared library and IR program.
+
+    Full calls supply every parameter and return None. Omitting Out parameters
+    allocates CPU tensors and returns the IR's return aliases in declared order.
+    All tensors are contiguous, one-dimensional CPU float32 tensors. Writes
+    must not overlap other parameters because fused loops reorder tile accesses.
+    """
+
+    def __init__(
+        self,
+        program: _ir.Program,
+        output_dir: str,
+        config: dict[str, Any],
+        target: sve_codegen.SVETargetConfig,
+    ) -> None:
+        import torch  # noqa: PLC0415
+
+        self.program = program
+        self.output_dir = output_dir
+        self._config = config
+        self._target = target
+        self._torch = torch
+        self._tensor_type = torch.Tensor
+        self._fp32 = torch.float32
+        self._names = tuple(p["name"] for p in config["params"])
+        self._shapes = tuple(tuple(p["shape"]) for p in config["params"])
+        self._is_out = tuple(p["direction"] == "Out" for p in config["params"])
+        self._input_count = sum(not is_out for is_out in self._is_out)
+        self._return_indices = tuple(config["return_indices"])
+        self._n = config["n"]
+        self._buffer_bytes = tuple(shape[0] * ctypes.sizeof(ctypes.c_float) for shape in self._shapes)
+        # The validation plan is immutable; tensor metadata and addresses are
+        # deliberately NOT cached, since resize_/set_ can change the same object.
+        self._overlap_pairs = tuple(
+            (i, j)
+            for i, p in enumerate(config["params"])
+            for j in range(i + 1, len(config["params"]))
+            if p["direction"] != "In" or config["params"][j]["direction"] != "In"
+        )
+        self._library = ctypes.CDLL(str(Path(output_dir) / "kernels" / "sve" / config["library"]))
+        self._kernel = getattr(self._library, config["symbol"])
+        # ctypes converts validated integer addresses directly to void pointers;
+        # no per-argument cast()/POINTER object is needed on the hot path.
+        self._kernel.argtypes = [ctypes.c_void_p] * len(self._names) + [ctypes.c_int64]
+        self._kernel.restype = None
+
+    def __str__(self) -> str:
+        return self.output_dir
+
+    def __fspath__(self) -> str:
+        return self.output_dir
+
+    def __call__(self, *args: Any, config: Any = None) -> Any:
+        # Validate per call: Linux SVE vector length is thread-local and mutable.
+        if self._target.march != "native":
+            _check_execution_target(self._target)
+        if config is not None and config.device_id != 0:
+            raise ValueError("CPU execution does not accept an NPU device_id")
+        return_style = len(args) != len(self._names)
+        if return_style:
+            if len(args) != self._input_count:
+                raise TypeError(
+                    f"Expected {len(self._names)} tensors or {self._input_count} inputs, got {len(args)}"
+                )
+            supplied = iter(args)
+            tensors = tuple(
+                self._torch.empty(shape, dtype=self._fp32, device="cpu") if is_out else next(supplied)
+                for shape, is_out in zip(self._shapes, self._is_out)
+            )
+        else:
+            tensors = args
+        addresses: list[int] = []
+        for name, shape, tensor in zip(self._names, self._shapes, tensors):
+            if not isinstance(tensor, self._tensor_type):
+                raise TypeError(f"Parameter '{name}' requires a torch.Tensor, got {type(tensor).__name__}")
+            if tensor.device.type != "cpu" or tensor.dtype != self._fp32:
+                raise ValueError(
+                    f"Parameter '{name}' requires CPU float32, got {tensor.device} {tensor.dtype}"
+                )
+            if tensor.shape != shape or not tensor.is_contiguous():
+                raise ValueError(
+                    f"Parameter '{name}' requires contiguous shape {list(shape)}; got {list(tensor.shape)}"
+                )
+            if tensor.requires_grad:
+                raise ValueError(f"Parameter '{name}' requires requires_grad=False")
+            addresses.append(tensor.data_ptr())
+        for i, j in self._overlap_pairs:
+            if (
+                addresses[i] < addresses[j] + self._buffer_bytes[j]
+                and addresses[j] < addresses[i] + self._buffer_bytes[i]
+            ):
+                raise ValueError(
+                    f"Parameter '{self._names[i]}' overlaps parameter '{self._names[j]}' "
+                    "with writable storage"
+                )
+        self._kernel(*addresses, self._n)
+        if return_style:
+            outputs = tuple(tensors[i] for i in self._return_indices)
+            return outputs[0] if len(outputs) == 1 else outputs
+        return None
+
+
+def compile_program(
+    program: _ir.Program,
+    output_dir: str,
+    *,
+    target: sve_codegen.SVETargetConfig | None = None,
+    dump_passes: bool | PassDumpLevel = False,
+    lowered_program: _ir.Program | None = None,
+) -> CPUCompiledProgram:
+    """Compile a single InCore function for execution on the current CPU.
+
+    Source-only cross compilation remains available through compile_to_files.
+    A runtime callable is created only for a target the host can execute.
+    """
+    target = target or sve_codegen.SVETargetConfig.native()
+    _check_execution_target(target)
+    if len(program.functions) != 1:
+        raise ValueError(f"CPU runtime requires one InCore entry function, got {len(program.functions)}")
+    output_dir = os.path.abspath(output_dir)
+    if lowered_program is None:
+        lowered_program = sve_codegen.lower(
+            program, dump_passes=dump_passes, passes_dump_dir=os.path.join(output_dir, "passes_dump")
+        )
+    files = sve_codegen.generate(lowered_program, target)
+    for name, content in files.items():
+        path = Path(output_dir) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    configs = [json.loads(content) for name, content in files.items() if name.endswith(".json")]
+    kernel_config = configs[0]
+    directory = Path(output_dir) / "kernels" / "sve"
+    # dlopen caches by pathname. A fresh library path prevents recompilation
+    # into an explicit output_dir from silently executing an older loaded .so.
+    kernel_config["library"] = f"{kernel_config['kernel']}.{uuid.uuid4().hex}.so"
+    command = [
+        target.compiler,
+        *target.compile_flags(),
+        "-shared",
+        "-fPIC",
+        str(directory / kernel_config["source"]),
+        "-o",
+        str(directory / kernel_config["library"]),
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=True)
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"CPU compiler '{target.compiler}' was not found") from exc
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"CPU compilation failed ({exc.returncode}): {exc.stderr}") from exc
+    (directory / "build.json").write_text(
+        json.dumps({"command": command, "stdout": result.stdout, "stderr": result.stderr}, indent=2) + "\n"
+    )
+    return CPUCompiledProgram(program, output_dir, kernel_config, target)

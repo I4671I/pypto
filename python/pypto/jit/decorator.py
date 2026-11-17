@@ -75,7 +75,7 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import emit_source_loc_default
 from pypto.compile_profiling import get_active_profiler
 from pypto.ir.compile import _validate_pass_context_conflicts, make_default_output_dir
-from pypto.ir.pass_manager import PassDumpLevel, coerce_dump_level
+from pypto.ir.pass_manager import OptimizationStrategy, PassDumpLevel, coerce_dump_level
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir
 from pypto.pypto_core import passes as _passes
@@ -1074,7 +1074,12 @@ class JITFunction:
         )
 
         compile_kwargs, bypass_cache = _resolve_compile_request(run_config)
-        target_platform = _platform_string(compile_kwargs["backend_type"], compile_kwargs["execution_mode"])
+        is_cpu = compile_kwargs["strategy"] == OptimizationStrategy.CPUSVE
+        target_platform = (
+            "cpu-native"
+            if is_cpu
+            else _platform_string(compile_kwargs["backend_type"], compile_kwargs["execution_mode"])
+        )
         cache_config = capture_cache_config(getattr(run_config, "cache_config", None))
         record_stats(requests=1)
         if not cache_config.enabled:
@@ -1127,7 +1132,9 @@ class JITFunction:
         )
 
         with self._cache_lock:
-            if cache_config.enabled:
+            # CPU shares the specialization/invalidation key and L1 lock, but
+            # its native libraries cannot be restored by the NPU disk loader.
+            if cache_config.enabled and not is_cpu:
                 from ._persistent import resolve_persistent  # noqa: PLC0415
 
                 compiled = resolve_persistent(

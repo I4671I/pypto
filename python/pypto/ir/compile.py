@@ -32,12 +32,14 @@ from pypto.pypto_core import ir as _ir_core
 from pypto.pypto_core import passes as _passes
 
 from .pass_manager import OptimizationStrategy, PassDumpLevel, PassManager
+from .sve_codegen import SVETargetConfig
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .compiled_artifact import CompiledArtifact
     from .compiled_program import CompiledProgram
+    from .cpu_program import CPUCompiledProgram
     from .distributed_compiled_program import DistributedCompiledProgram
     from .param_info import ParamInfo
 
@@ -204,7 +206,12 @@ def _run_pass_pipeline(  # noqa: PLR0913
     passes_dump_dir: str | None = None,
 ) -> _PassPipelineResult:
     """Resolve pass settings and run the configured pass pipeline."""
-    effective_backend_type = _select_backend(backend_type=backend_type, platform=platform)
+    # CPU passes must not configure Ascend's process-wide backend singleton.
+    effective_backend_type = (
+        backend_type
+        if strategy == OptimizationStrategy.CPUSVE
+        else _select_backend(backend_type=backend_type, platform=platform)
+    )
     outer = _validate_pass_context_conflicts(
         operation=operation,
         verification_level=verification_level,
@@ -248,6 +255,13 @@ def _run_pass_pipeline(  # noqa: PLR0913
         dbc_flag = enable_pypto_l0c_double_buffer if enable_pypto_l0c_double_buffer is not None else False
         rt = runtime if runtime is not None else _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
         buffer_ir = True
+    if strategy == OptimizationStrategy.CPUSVE:
+        cpu_disabled = _passes.DiagnosticCheckSet()
+        cpu_disabled.insert(_passes.DiagnosticCheck.TileInnermostDimGranularity)
+        disabled = disabled.union_with(cpu_disabled)
+        from .sve_codegen import _prepare_cpu_entry  # noqa: PLC0415
+
+        program = _prepare_cpu_entry(program)
     ctx = _passes.PassContext(instruments, vlevel, dphase, disabled, mplan, dbc_flag, rt, buffer_ir)
 
     if mplan == _passes.MemoryPlanner.PTOAS:
@@ -324,7 +338,8 @@ def compile(  # noqa: PLR0913
     emit_source_loc: bool | None = None,
     dump_ptoas_passes: bool = False,
     runtime: _passes.RuntimeKind | None = None,
-) -> "CompiledProgram | DistributedCompiledProgram":
+    cpu_target: SVETargetConfig | None = None,
+) -> "CompiledProgram | DistributedCompiledProgram | CPUCompiledProgram":
     """Compile a Program through passes and codegen.
 
     This function provides a complete compilation pipeline that:
@@ -347,6 +362,8 @@ def compile(  # noqa: PLR0913
             set (and non-empty), else ``build_output``. The suffix is opaque --
             do not derive one; read ``compiled.output_dir`` instead.
         strategy: Optimization strategy to use (default: Default)
+        cpu_target: CPU compiler target for CPUSVE. None compiles for the native
+            host CPU. Explicit SVE targets require compatible execution hardware.
         dump_passes: Per-pass IR dump control. A ``PassDumpLevel``
             (``NONE`` / ``CONCISE`` / ``EXPLICIT``) or a ``bool``
             (``True`` -> ``CONCISE``, ``False`` -> ``NONE``). ``EXPLICIT`` makes
@@ -422,7 +439,8 @@ def compile(  # noqa: PLR0913
             and is what a ``ChipWorker`` must match to bind the program.
 
     Returns:
-        A :class:`CompiledProgram` that wraps the output directory and can
+        CPUSVE returns a CPUCompiledProgram for CPU tensor execution. Other
+        strategies return a :class:`CompiledProgram` that wraps the output directory and can
         be called with torch tensors.  For backward compatibility it also
         behaves like a path string (``str(result)`` returns the output dir).
 
@@ -434,6 +452,29 @@ def compile(  # noqa: PLR0913
         >>> c = compiled(a, b)          # return style
         >>> compiled(a, b, c, config=RunConfig(device_id=1))  # specify device
     """
+    if strategy == OptimizationStrategy.CPUSVE:
+        from .cpu_program import compile_program  # noqa: PLC0415
+
+        if platform is not None or distributed_config is not None or profiling or dump_ptoas_passes:
+            raise ValueError("CPUSVE does not support NPU platform, distribution, profiling or PTOAS dumps")
+        output_dir = output_dir or make_default_output_dir(program.name)
+        lowered = _run_pass_pipeline(
+            program,
+            operation="compile",
+            strategy=strategy,
+            verification_level=verification_level,
+            diagnostic_phase=diagnostic_phase,
+            disabled_diagnostics=disabled_diagnostics,
+            memory_planner=memory_planner,
+            enable_pypto_l0c_double_buffer=enable_pypto_l0c_double_buffer,
+            runtime=runtime,
+            dump_passes=dump_passes,
+            passes_dump_dir=os.path.join(output_dir, "passes_dump"),
+        ).transformed_program
+        return compile_program(program, output_dir, target=cpu_target, lowered_program=lowered)
+    if cpu_target is not None:
+        raise ValueError("cpu_target requires strategy=OptimizationStrategy.CPUSVE")
+
     from ._artifact_metadata import ArtifactMetadata  # noqa: PLC0415
     from ._compile_contract import entry_function, external_parameter_names, return_aliases  # noqa: PLC0415
     from .compiled_artifact import CompiledArtifact  # noqa: PLC0415
