@@ -33,6 +33,9 @@ SVE_KERNEL_DIR = "kernels/sve"
 # matching nothing (see operator-identity rules).
 _LOAD_OP = _ir_core.get_op("tile.load").name
 _STORE_OP = _ir_core.get_op("tile.store").name
+_RELU_OP = _ir_core.get_op("tile.relu").name
+_ROW_SUM_OP = _ir_core.get_op("tile.row_sum").name
+_CREATE_OP = _ir_core.get_op("tile.create").name
 # Element-wise binary tile ops and their C operators. All supported dtypes are
 # IEEE-754 floating point, where C's operators have the same per-element
 # rounding as the tile op, so CPU results stay bit-exact against a float32
@@ -50,6 +53,8 @@ _SVE_VECTOR_BITS = (128, 256, 512, 1024, 2048)
 # Names the kernel body itself uses; parameters must not shadow them.
 _LOOP_INDEX = "i"
 _LOOP_BOUND = "n"
+_BLOCK_BASE = "block"
+_RELU_HELPER = "pypto_cpu_relu"
 _SSA_SUFFIX_RE = re.compile(r"__ssa_v\d+$")
 _NON_IDENTIFIER_RE = re.compile(r"\W")
 
@@ -76,6 +81,17 @@ class SVETargetConfig:
         streaming: Mark kernels ``__arm_streaming`` so the compiler brackets
             them with ``smstart``/``smstop``. This is the SME hook for future
             matrix kernels; element-wise kernels run in non-streaming mode.
+        loop_block_size: Optional fixed-trip-count inner loop, followed by a
+            runtime-bounded tail. Zero keeps the original single loop.
+        restrict_writes: Qualify writable pointers with C ``restrict``. Enable
+            only when callers guarantee disjoint writable buffers, as the CPU
+            callable does. Read-only inputs may still alias each other.
+        prefetch_distance: Optional lookahead in FP32 elements for read-only
+            load windows. Requires loop blocking; zero disables prefetching.
+        row_sum_accumulators: Independent partial sums for RowSum, combined
+            by a balanced tree. One selects ordered sequential accumulation.
+        row_sum_acc_dtype: Internal RowSum accumulator precision. Defaults to
+            float64 for accuracy; input and output tensors remain float32.
     """
 
     vector_bits: int | None = 512
@@ -84,6 +100,11 @@ class SVETargetConfig:
     opt_level: str = "-O3"
     interleave: bool = False
     streaming: bool = False
+    loop_block_size: int = 0
+    restrict_writes: bool = False
+    prefetch_distance: int = 0
+    row_sum_accumulators: int = 64
+    row_sum_acc_dtype: str = "float64"
 
     @classmethod
     def native(cls) -> "SVETargetConfig":
@@ -91,6 +112,31 @@ class SVETargetConfig:
         return cls(compiler="cc", march="native", vector_bits=None)
 
     def __post_init__(self) -> None:
+        count = self.row_sum_accumulators
+        if self.row_sum_acc_dtype not in ("float32", "float64"):
+            raise ValueError("row_sum_acc_dtype must be 'float32' or 'float64'")
+        if type(count) is not int or count < 1 or count > 256 or count & (count - 1):
+            raise ValueError(f"row_sum_accumulators must be a power of two from 1 through 256, got {count!r}")
+        if type(self.prefetch_distance) is not int or not 0 <= self.prefetch_distance <= 2**63 - 1:
+            raise ValueError(f"prefetch_distance must be a nonnegative int64, got {self.prefetch_distance!r}")
+        if self.prefetch_distance and not self.loop_block_size:
+            raise ValueError("prefetch_distance requires a nonzero loop_block_size")
+        if type(self.loop_block_size) is not int or self.loop_block_size not in (
+            0,
+            16,
+            32,
+            64,
+            128,
+            256,
+            512,
+            1024,
+        ):
+            raise ValueError(
+                "loop_block_size must be zero or a power of two from 16 through 1024, "
+                f"got {self.loop_block_size}"
+            )
+        if type(self.restrict_writes) is not bool:
+            raise ValueError(f"restrict_writes must be bool, got {self.restrict_writes!r}")
         if self.vector_bits is not None and self.vector_bits not in _SVE_VECTOR_BITS:
             raise ValueError(f"vector_bits must be one of {_SVE_VECTOR_BITS} or None, got {self.vector_bits}")
         if self.streaming and "+sme" not in self.march:
@@ -155,7 +201,7 @@ def _static_extent(shape: list[_ir_core.Expr], what: str, func_name: str) -> int
 class _KernelEmitter:
     """Translate one InCore function of early Tile IR into a C kernel.
 
-    The body must be straight-line ``tile.load`` / element-wise binary tile ops /
+    The body must be straight-line ``tile.load`` / element-wise arithmetic or ReLU /
     ``tile.store`` followed by a return, which is exactly what
     ``ConvertTensorToTileOps`` produces for element-wise tensor code. All tiles
     share one 1-D extent, so the body fuses into a single loop over
@@ -177,20 +223,33 @@ class _KernelEmitter:
         # parameter it wrote, so a later store or the return can name it.
         self._tensor_aliases: dict[int, int] = {}
         self._param_extents: dict[int, int] = {}
+        self._param_shapes: dict[int, list[int]] = {}
         # Store offsets per output parameter; all windows share self._extent.
         self._store_offsets: dict[str, list[int]] = {}
         self._assignments: list[str] = []
         self._extent: int | None = None
         self._returns: list[int] = []
+        self._uses_relu = False
+        self._prefetch_sources: set[tuple[str, int]] = set()
 
     def _error(self, message: str) -> ValueError:
         return ValueError(f"SVE codegen in '{self._func.name}': {message}")
 
     # ------------------------------------------------------------------ params
 
+    def _parameter_shape(self, param_type: _ir_core.TensorType, name: str) -> list[int]:
+        return [_static_extent(list(param_type.shape), f"parameter '{name}'", self._func.name)]
+
+    def _reserved_identifiers(self) -> set[str]:
+        return {_LOOP_INDEX, _LOOP_BOUND, _RELU_HELPER}
+
     def _bind_params(self) -> list[str]:
         """Map tensor parameters to unique C identifiers and return the C parameter list."""
-        used = {_LOOP_INDEX, _LOOP_BOUND}
+        used = self._reserved_identifiers()
+        if self._target.prefetch_distance:
+            used.add("__builtin_prefetch")
+        if self._target.loop_block_size:
+            used.add(_BLOCK_BASE)
         c_params: list[str] = []
         for param, direction in zip(self._func.params, self._func.param_directions):
             param_type = param.type
@@ -203,7 +262,7 @@ class _KernelEmitter:
                     f"parameter '{param.name_hint}' has dtype {param_type.dtype.to_string()}; "
                     "only fp32 is supported"
                 )
-            extent = _static_extent(list(param_type.shape), f"parameter '{param.name_hint}'", self._func.name)
+            shape = self._parameter_shape(param_type, param.name_hint)
             base = _NON_IDENTIFIER_RE.sub("_", _SSA_SUFFIX_RE.sub("", param.name_hint)) or "arg"
             name = base
             suffix = 1
@@ -213,9 +272,15 @@ class _KernelEmitter:
             used.add(name)
             self._param_names[param.unique_id] = name
             self._param_directions[param.unique_id] = direction
-            self._param_extents[param.unique_id] = extent
+            self._param_shapes[param.unique_id] = shape
+            self._param_extents[param.unique_id] = shape[-1]  # vectors or one-row matrices
             self._tensor_aliases[param.unique_id] = param.unique_id
-            c_params.append(f"{param_type.dtype.to_c_type_string()}* {name}")
+            qualifier = (
+                "restrict "
+                if self._target.restrict_writes and direction != _ir_core.ParamDirection.In
+                else ""
+            )
+            c_params.append(f"{param_type.dtype.to_c_type_string()}* {qualifier}{name}")
         return c_params
 
     def _param_operand(self, expr: _ir_core.Expr, role: str) -> tuple[int, str, int]:
@@ -245,7 +310,7 @@ class _KernelEmitter:
     def _emit_load(self, var: _ir_core.Var, call: _ir_core.Call) -> None:
         # tile.load(tensor, offsets, shapes, valid_shapes)
         tensor, offsets, shapes, valid_shapes = call.args
-        _, name, tensor_extent = self._param_operand(tensor, "tile.load source")
+        param_id, name, tensor_extent = self._param_operand(tensor, "tile.load source")
         if name in self._store_offsets:
             raise self._error(
                 f"tile.load reads '{name}' after a tile.store wrote it; the fused loop cannot order that"
@@ -260,6 +325,8 @@ class _KernelEmitter:
             )
         self._use_extent(extent)
         self._tiles[var.unique_id] = _TileElement(self._element(name, offset), extent)
+        if self._param_directions[param_id] == _ir_core.ParamDirection.In:
+            self._prefetch_sources.add((name, offset))
 
     def _emit_store(self, var: _ir_core.Var, call: _ir_core.Call) -> None:
         # tile.store(tile, offsets, output_tensor) -> the updated output tensor
@@ -295,6 +362,15 @@ class _KernelEmitter:
         expr = f"{lhs.as_operand()} {c_operator} {rhs.as_operand()}"
         self._tiles[var.unique_id] = _TileElement(expr, lhs.extent, compound=True)
 
+    def _emit_relu(self, var: _ir_core.Var, call: _ir_core.Call) -> None:
+        (operand,) = call.args
+        value = self._tile_operand(operand)
+        self._uses_relu = True
+        # Passing by value avoids duplicating a compound operand's evaluation.
+        # The comparison in the helper preserves NaNs and the sign of zero;
+        # max-number intrinsics/fmaxf would incorrectly turn a NaN into zero.
+        self._tiles[var.unique_id] = _TileElement(f"{_RELU_HELPER}({value.expr})", value.extent)
+
     def _emit_assign(self, stmt: _ir_core.AssignStmt) -> None:
         call = stmt.value
         if not isinstance(call, _ir_core.Call):
@@ -306,6 +382,8 @@ class _KernelEmitter:
             self._emit_store(stmt.var, call)
         elif op_name in _BINARY_C_OPERATORS:
             self._emit_binary(stmt.var, call, _BINARY_C_OPERATORS[op_name])
+        elif op_name == _RELU_OP:
+            self._emit_relu(stmt.var, call)
         else:
             raise self._error(f"operator {op_name} is not supported yet")
 
@@ -341,6 +419,7 @@ class _KernelEmitter:
         """Return the C source of the kernel."""
         c_params = self._bind_params()
         self._visit_body()
+        assert self._extent is not None  # a stored tile was required by _visit_body
         interleave = "enable" if self._target.interleave else "disable"
         attributes = " __arm_streaming" if self._target.streaming else ""
         lines = [
@@ -349,9 +428,53 @@ class _KernelEmitter:
             f"callers pass {_LOOP_BOUND} <= {self._extent}, the tile length.",
             "#include <stdint.h>",
             "",
-            f"void {self.symbol}({', '.join([*c_params, f'int64_t {_LOOP_BOUND}'])}){attributes} {{",
+        ]
+        if self._uses_relu:
+            lines += [
+                f"static inline float {_RELU_HELPER}(float value) {{",
+                "    return value < 0.0f ? 0.0f : value;",
+                "}",
+                "",
+            ]
+        lines.append(f"void {self.symbol}({', '.join([*c_params, f'int64_t {_LOOP_BOUND}'])}){attributes} {{")
+        first_index = "0"
+        block_size = self._target.loop_block_size
+        if block_size and self._extent >= block_size:
+            # Keep the original index in every expression so shifted windows,
+            # compound ops and multiple stores use the same lowering rules.
+            # n - block avoids overflow in the outer loop condition. The final
+            # loop handles all lengths, including direct calls with partial n.
+            lines += [
+                f"    int64_t {_BLOCK_BASE} = 0;",
+                f"    for (; {_LOOP_BOUND} - {_BLOCK_BASE} >= {block_size}; "
+                f"{_BLOCK_BASE} += {block_size}) {{",
+            ]
+            distance = self._target.prefetch_distance
+            if distance and self._prefetch_sources:
+                # Form every hinted pointer within its validated load window,
+                # even though a prefetch is non-faulting on common CPUs. The
+                # strict comparison excludes one-past-end. Deduplicate windows
+                # and hint only read-only inputs; writable arguments are skipped.
+                lines.append(f"        if ({_LOOP_BOUND} - {_BLOCK_BASE} > {distance}) {{")
+                for name, offset in sorted(self._prefetch_sources):
+                    pointer = f"{name} + {_BLOCK_BASE} + {distance}"
+                    if offset:
+                        pointer += f" + {offset}"
+                    lines.append(f"            __builtin_prefetch({pointer}, 0, 3);")
+                lines.append("        }")
+            lines += [
+                f"        #pragma clang loop vectorize(enable) interleave({interleave})",
+                f"        for (int64_t {_LOOP_INDEX} = {_BLOCK_BASE}; "
+                f"{_LOOP_INDEX} < {_BLOCK_BASE} + {block_size}; {_LOOP_INDEX}++) {{",
+                *(f"            {assignment}" for assignment in self._assignments),
+                "        }",
+                "    }",
+            ]
+            first_index = _BLOCK_BASE
+        lines += [
             f"    #pragma clang loop vectorize(enable) interleave({interleave})",
-            f"    for (int64_t {_LOOP_INDEX} = 0; {_LOOP_INDEX} < {_LOOP_BOUND}; {_LOOP_INDEX}++) {{",
+            f"    for (int64_t {_LOOP_INDEX} = {first_index}; "
+            f"{_LOOP_INDEX} < {_LOOP_BOUND}; {_LOOP_INDEX}++) {{",
             *(f"        {assignment}" for assignment in self._assignments),
             "    }",
             "}",
@@ -369,7 +492,7 @@ class _KernelEmitter:
                     "name": self._param_names[param.unique_id],
                     "direction": direction.name,
                     "dtype": tensor_type.dtype.to_string(),
-                    "shape": [_static_extent(list(tensor_type.shape), "parameter", self._func.name)],
+                    "shape": self._param_shapes[param.unique_id],
                 }
             )
         return {
@@ -381,11 +504,189 @@ class _KernelEmitter:
             "compiler": self._target.compiler,
             "flags": self._target.compile_flags(),
             "streaming": self._target.streaming,
+            "loop_block_size": self._target.loop_block_size,
+            "restrict_writes": self._target.restrict_writes,
+            "prefetch_distance": self._target.prefetch_distance,
             "return_indices": [
                 next(i for i, p in enumerate(self._func.params) if p.unique_id == param_id)
                 for param_id in self._returns
             ],
         }
+
+
+class _RowSumEmitter(_KernelEmitter):
+    """Lower one full-row load/create/row_sum/store, keeping the existing IR API.
+
+    This path deliberately does not flatten arbitrary 2-D tensor programs.
+    The scratch tile is a typed, same-shape allocation in the IR; the CPU owns
+    its reduction temporaries and never reads the uninitialized scratch value.
+    """
+
+    def _reserved_identifiers(self) -> set[str]:
+        return super()._reserved_identifiers() | {"partial", "lane", "sum"}
+
+    def _row_shape(self, shape: list[_ir_core.Expr], what: str) -> list[int]:
+        if len(shape) != 2 or any(not isinstance(x, _ir_core.ConstInt) for x in shape):
+            raise self._error(f"RowSum requires a static [1, N] shape for {what}")
+        sizes = [x.value for x in shape if isinstance(x, _ir_core.ConstInt)]
+        if sizes[0] != 1 or sizes[1] <= 0:
+            raise self._error(f"RowSum requires a nonempty single row [1, N] for {what}, got {sizes}")
+        return sizes
+
+    def _parameter_shape(self, param_type: _ir_core.TensorType, name: str) -> list[int]:
+        return self._row_shape(list(param_type.shape), f"parameter '{name}'")
+
+    def _check_row_load(self, call: _ir_core.Call, source_id: int, shape: list[int]) -> None:
+        tensor, offsets, sizes, valid = call.args
+        if not isinstance(tensor, _ir_core.Var) or tensor.unique_id != source_id:
+            raise self._error("RowSum must load its read-only input tensor directly")
+        if (
+            _const_int_list(offsets, "RowSum load offsets", self._func.name) != [0, 0]
+            or _const_int_list(sizes, "RowSum load shape", self._func.name) != shape
+            or _const_int_list(valid, "RowSum valid shape", self._func.name) != shape
+        ):
+            raise self._error("RowSum requires a full input row at offset [0, 0]")
+
+    def _check_row_scratch(self, var: _ir_core.Var, shape: list[int]) -> None:
+        tile_type = var.type
+        if (
+            not isinstance(tile_type, _ir_core.TileType)
+            or tile_type.dtype != DataType.FP32
+            or self._row_shape(list(tile_type.shape), "scratch") != shape
+        ):
+            raise self._error("RowSum scratch must be a same-shape FP32 tile.create")
+
+    def _parse_reduction(self) -> tuple[str, str]:
+        inputs = [
+            p
+            for p, d in zip(self._func.params, self._func.param_directions)
+            if d == _ir_core.ParamDirection.In
+        ]
+        outputs = [
+            p
+            for p, d in zip(self._func.params, self._func.param_directions)
+            if d == _ir_core.ParamDirection.Out
+        ]
+        if len(self._func.params) != 2 or len(inputs) != 1 or len(outputs) != 1:
+            raise self._error("RowSum requires exactly one In tensor and one Out tensor")
+        source, destination = inputs[0], outputs[0]
+        shape = self._param_shapes[source.unique_id]
+        if self._param_shapes[destination.unique_id] != [1, 1]:
+            raise self._error("RowSum output must have shape [1, 1]")
+        self._extent = shape[1]
+        load_id = scratch_id = reduced_id = None
+        stored = returned = False
+        body = self._func.body
+        statements = list(body) if isinstance(body, _ir_core.SeqStmts) else [body]
+        for stmt in statements:
+            if returned:
+                raise self._error("RowSum return must be the final statement")
+            if isinstance(stmt, _ir_core.ReturnStmt):
+                self._check_return(stmt)
+                returned = True
+                continue
+            if not isinstance(stmt, _ir_core.AssignStmt) or not isinstance(stmt.value, _ir_core.Call):
+                raise self._error("RowSum supports only a full-row load, scratch create, sum, and store")
+            call, var = stmt.value, stmt.var
+            name = call.op.name
+            if name == _LOAD_OP and load_id is None:
+                self._check_row_load(call, source.unique_id, shape)
+                load_id = var.unique_id
+            elif name == _CREATE_OP and scratch_id is None:
+                self._check_row_scratch(var, shape)
+                scratch_id = var.unique_id
+            elif name == _ROW_SUM_OP and reduced_id is None:
+                value, scratch = call.args
+                if (
+                    not isinstance(value, _ir_core.Var)
+                    or value.unique_id != load_id
+                    or not isinstance(scratch, _ir_core.Var)
+                    or scratch.unique_id != scratch_id
+                ):
+                    raise self._error("RowSum requires its direct load and created scratch operands")
+                reduced_id = var.unique_id
+            elif name == _STORE_OP and not stored:
+                value, offsets, tensor = call.args
+                if (
+                    not isinstance(value, _ir_core.Var)
+                    or value.unique_id != reduced_id
+                    or not isinstance(tensor, _ir_core.Var)
+                    or tensor.unique_id != destination.unique_id
+                    or _const_int_list(offsets, "RowSum store offsets", self._func.name) != [0, 0]
+                ):
+                    raise self._error("RowSum must store its reduced value to output offset [0, 0]")
+                self._tensor_aliases[var.unique_id] = destination.unique_id
+                stored = True
+            else:
+                raise self._error(f"RowSum does not support surrounding operator {name} or repeated stages")
+        if (
+            load_id is None
+            or scratch_id is None
+            or reduced_id is None
+            or not stored
+            or not returned
+            or self._returns != [destination.unique_id]
+        ):
+            raise self._error("RowSum requires one complete load/create/sum/store returning its output")
+        return self._param_names[source.unique_id], self._param_names[destination.unique_id]
+
+    def emit(self) -> str:
+        if self._target.streaming:
+            raise self._error("RowSum currently supports only non-streaming CPU kernels")
+        if self._target.loop_block_size or self._target.prefetch_distance:
+            raise self._error("RowSum does not yet support element-wise blocking/prefetch options")
+        params = self._bind_params()
+        source, destination = self._parse_reduction()
+        assert self._extent is not None
+        count = self._target.row_sum_accumulators
+        self._partial_count = count if self._extent >= count else 1
+        count = self._partial_count
+        accumulator_type = "float" if self._target.row_sum_acc_dtype == "float32" else "double"
+        lines = [
+            f"// Generated by pypto.ir.sve_codegen from RowSum '{self._func.name}'.",
+            f"// Sums input prefix [0, n), 0 <= n <= {self._extent}; writes one FP32 result.",
+            "#include <stdint.h>",
+            "",
+            f"void {self.symbol}({', '.join([*params, 'int64_t n'])}) {{",
+        ]
+        if count == 1:
+            lines += [
+                f"    {accumulator_type} sum = 0.0;",
+                "    for (int64_t i = 0; i < n; i++) {",
+                f"        sum += {source}[i];",
+                "    }",
+            ]
+        else:
+            # Each lane retains input order. Reassociation happens explicitly
+            # across independent lanes, never through a global fast-math flag.
+            lines += [
+                f"    {accumulator_type} partial[{count}] = {{0.0}};",
+                "    int64_t i = 0;",
+                f"    for (; n - i >= {count}; i += {count}) {{",
+                "        #pragma clang loop vectorize(enable) interleave(disable)",
+                f"        for (int64_t lane = 0; lane < {count}; lane++) {{",
+                f"            partial[lane] += {source}[i + lane];",
+                "        }",
+                "    }",
+                "    for (; i < n; i++) {",
+                f"        partial[i % {count}] += {source}[i];",
+                "    }",
+            ]
+            terms = [f"partial[{i}]" for i in range(count)]
+            while len(terms) > 1:
+                terms = [f"({terms[i]} + {terms[i + 1]})" for i in range(0, len(terms), 2)]
+            lines.append(f"    {accumulator_type} sum = {terms[0]};")
+        lines += [f"    {destination}[0] = sum;", "}"]
+        return "\n".join(lines) + "\n"
+
+    def build_config(self) -> dict[str, object]:
+        config = super().build_config()
+        config.update(
+            operation="row_sum",
+            row_sum_accumulators=self._partial_count,
+            row_sum_acc_dtype=self._target.row_sum_acc_dtype,
+        )
+        return config
 
 
 def _cpu_pass_context() -> _passes.PassContext:
@@ -497,7 +798,14 @@ def generate(program: _ir_core.Program, target: SVETargetConfig | None = None) -
                 f"SVE codegen: function '{func.name}' is at the {func.ir_stage.name} stage; "
                 "lower it with OptimizationStrategy.CPUSVE"
             )
-        emitter = _KernelEmitter(func, target)
+        statements = list(func.body) if isinstance(func.body, _ir_core.SeqStmts) else [func.body]
+        is_row_sum = any(
+            isinstance(stmt, _ir_core.AssignStmt)
+            and isinstance(stmt.value, _ir_core.Call)
+            and stmt.value.op.name == _ROW_SUM_OP
+            for stmt in statements
+        )
+        emitter = _RowSumEmitter(func, target) if is_row_sum else _KernelEmitter(func, target)
         files[f"{SVE_KERNEL_DIR}/{func.name}.c"] = emitter.emit()
         files[f"{SVE_KERNEL_DIR}/{func.name}.json"] = json.dumps(emitter.build_config(), indent=2) + "\n"
     return files

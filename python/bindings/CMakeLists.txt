@@ -89,3 +89,51 @@ endif()
 
 # Generate dSYM on macOS for libbacktrace debug symbols
 pypto_add_apple_dsymutil(${LIBRARY_NAME})
+
+# The CPU fast path is separate from the compiler module: its Torch C++ ABI is
+# optional and must match the Torch wheel in the build environment.
+option(PYPTO_BUILD_CPU_RUNTIME "Build the version-matched Torch CPU dispatch extension" OFF)
+if(PYPTO_BUILD_CPU_RUNTIME)
+    execute_process(
+        COMMAND "${Python_EXECUTABLE}" -c "import torch; print(torch.utils.cmake_prefix_path)"
+        OUTPUT_VARIABLE _torch_cmake_prefix OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _torch_prefix_result
+    )
+    execute_process(
+        COMMAND "${Python_EXECUTABLE}" -c "import torch; print(torch.__version__)"
+        OUTPUT_VARIABLE _torch_python_version OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _torch_version_result
+    )
+    if(NOT _torch_prefix_result EQUAL 0 OR NOT _torch_version_result EQUAL 0)
+        message(FATAL_ERROR "The CPU dispatch extension requires Torch in the build Python environment")
+    endif()
+    list(APPEND CMAKE_PREFIX_PATH "${_torch_cmake_prefix}")
+    # A reused build directory must not select a different environment's cached
+    # Torch/Caffe2 configs while stamping this environment's Torch version.
+    set(Torch_DIR "${_torch_cmake_prefix}/Torch" CACHE PATH "Matching Torch config" FORCE)
+    set(Caffe2_DIR "${_torch_cmake_prefix}/Caffe2" CACHE PATH "Matching Torch dependency config" FORCE)
+    find_package(Torch CONFIG REQUIRED)
+    unset(_torch_python_library CACHE)
+    find_library(_torch_python_library torch_python PATHS "${TORCH_INSTALL_PREFIX}/lib" NO_DEFAULT_PATH)
+    if(NOT _torch_python_library)
+        message(FATAL_ERROR "The CPU dispatch extension requires the matching Torch Python library")
+    endif()
+    nanobind_add_module(_cpu_runtime NOMINSIZE cpu_runtime.cpp)
+    # Recent Torch headers use C++20; do not raise the compiler core's standard.
+    set_target_properties(_cpu_runtime PROPERTIES CXX_STANDARD 20)
+    target_include_directories(_cpu_runtime SYSTEM PRIVATE ${TORCH_INCLUDE_DIRS})
+    target_link_libraries(_cpu_runtime PRIVATE ${TORCH_LIBRARIES} "${_torch_python_library}")
+    separate_arguments(_torch_cxx_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
+    target_compile_options(_cpu_runtime PRIVATE ${_torch_cxx_flags})
+    target_compile_definitions(_cpu_runtime PRIVATE PYPTO_CPU_TORCH_VERSION="${_torch_python_version}")
+    set_target_properties(_cpu_runtime PROPERTIES
+        BUILD_RPATH "${TORCH_INSTALL_PREFIX}/lib"
+        INSTALL_RPATH "$ORIGIN/../../torch/lib"
+    )
+    if(SKBUILD_MODE)
+        install(TARGETS _cpu_runtime DESTINATION ir)
+    else()
+        set_target_properties(_cpu_runtime PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/python/pypto/ir)
+    endif()
+endif()

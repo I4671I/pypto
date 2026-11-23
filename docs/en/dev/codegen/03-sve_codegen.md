@@ -1,7 +1,7 @@
 # SVE Codegen (Kunpeng CPU)
 
 `pypto.ir.sve_codegen` lowers early Tile IR to C kernels for Arm CPUs with SVE,
-such as Kunpeng 920F. PyPTO emits a plain element-wise C loop plus the target
+such as Kunpeng 920F. PyPTO emits portable element-wise or single-row reduction C loops plus the target
 flags; the C compiler's loop vectorizer turns the loop into SVE instructions.
 
 ## Pipeline
@@ -71,7 +71,8 @@ execution evidence on those hosts. `cpu_target=SVETargetConfig(...)` selects an
 explicit SVE target. Source-only cross compilation uses `compile_to_files` as
 before; creating an executable callable requires matching host capabilities.
 
-The callable accepts contiguous one-dimensional CPU `torch.float32` tensors.
+The callable accepts contiguous CPU `torch.float32` vectors and the single-row
+matrices described in the RowSum section below.
 Passing every argument writes outputs in place and returns `None`. Omitting all
 `Out` parameters allocates them and returns the IR return values in declared
 order. Writable tensors must not overlap any other argument. Autograd tensors,
@@ -111,11 +112,38 @@ The callable precomputes only immutable parameter descriptions and overlap
 check pairs. Tensor properties and current storage addresses are checked on
 every call, including when the same tensor object has been resized or rebound.
 `build.json` records the compiler invocation and output. Explicit SVE execution
-checks Linux HWCAP and the current thread's VL before dispatch. Streaming SME
+checks Linux HWCAP and the current thread's VL before every dispatch. The system
+library handle and function bindings are prepared lazily and reused within the
+process; capability bits and thread-local vector lengths are never cached. Streaming SME
 execution is not implemented. NPU platform, distributed execution, compile
 profiling, and PTOAS dumps are rejected for this CPU path.
 
-## Lowering Rules
+### Optional native CPU dispatch
+
+For repeated preallocated-output calls, an optional C++ dispatcher combines
+tensor validation, live SVE capability/VL checks, and the generated kernel call
+in one native entry. It uses the installed Torch headers and libraries and is
+enabled with `-DPYPTO_BUILD_CPU_RUNTIME=ON`. For an editable build with the build
+dependencies and Torch already installed:
+
+```bash
+source .claude/skills/testing/load-env.sh
+python -m pip install --no-build-isolation -e . \
+    -Ccmake.define.PYPTO_BUILD_CPU_RUNTIME=ON "-Cbuild.tool-args=-j$PYPTO_BUILD_JOBS"
+```
+
+The optional module requires a C++20-capable compiler for current Torch headers.
+The compiler core continues to use C++17. Rebuild the module after changing the
+Torch wheel; a missing or mismatched module uses the checked Python path.
+Full calls with 1–8 tensors use native dispatch. Custom tensor subclasses,
+allocating calls, and larger signatures retain the Python path. Tensor metadata,
+current storage pointers, and writable overlaps are rechecked on every dispatch.
+Explicit SVE targets also recheck HWCAP and thread-local VL; no input addresses
+or capability query results are cached.
+The dispatcher retains the generated library and releases the GIL during the
+kernel. Arguments must not be resized or rebound concurrently with execution.
+
+## Element-wise Lowering Rules
 
 The body must be straight-line code, which is what `ConvertTensorToTileOps`
 produces for element-wise tensor programs. All tiles share one 1-D extent, so the
@@ -128,6 +156,7 @@ supported op is pure.
 | Parameter `pl.Tensor[[N], pl.FP32]` | `float* <name>` (the SSA suffix is removed) |
 | `tile.load(a, [off], [N], [N])` | `a[i + off]` |
 | `tile.add` / `tile.sub` / `tile.mul` / `tile.div` | `+` / `-` / `*` / `/` |
+| `tile.relu(x)` | Inline helper returning `x < 0.0f ? 0.0f : x` |
 | `tile.store(t, [off], c)` | `c[i + off] = <t>;` |
 | `return c` | nothing — outputs are written in place |
 
@@ -149,6 +178,82 @@ length is a multiple of the SVE vector length. The SVE predicated loop covers
 the tail. Callers pass `n` less than or equal to the tile length that the build
 config records.
 
+### ReLU and Add + ReLU fusion
+
+The CPU backend supports `tile.relu`. It maps negative values (including
+negative infinity) to positive zero, preserves either zero sign and positive
+values, and propagates NaNs. NaN payloads and floating-point exception flags
+are not part of the CPU contract. Using `x > 0 ? x : 0` or C `fmaxf(x, 0)`
+would lose NaNs; neither is a correct replacement. Fast-math flags can also
+change these semantics and are not used by the default target.
+
+ReLU of an Add result is inlined in the same element-wise loop, without a
+temporary array. The helper takes its operand by value so an expression such
+as `a[i] + b[i]` appears once in the C expression. GCC 10.3 can still duplicate
+vector additions during SVE if-conversion, so inspect the final assembly when
+tuning; changing the C expression alone does not guarantee fewer instructions.
+Existing alias, shape,
+and live SVE target checks also apply to ReLU and fused calls.
+
+Write ReLU on an explicit Tile using `pl.load`, `pl.relu`, and `pl.store` in
+an `@pl.jit.incore` function. Tensor-level `pl.maximum(x, 0)` is a separate
+operator and is not added by this change. For correctness comparisons, some
+Torch CPU paths normalize negative zero while others preserve it; compare
+zero values numerically, NaNs by class, and other FP32 results bit for bit.
+
+For example, this native CPU JIT entry fuses Add and ReLU:
+
+```python
+@pl.jit.incore
+def add_relu_cpu(
+    a: pl.Tensor[[17], pl.FP32], b: pl.Tensor[[17], pl.FP32],
+    c: pl.Out[pl.Tensor[[17], pl.FP32]],
+) -> pl.Tensor[[17], pl.FP32]:
+    x = pl.load(a, [0], [17])
+    y = pl.load(b, [0], [17])
+    c = pl.store(pl.relu(pl.add(x, y)), [0], c)
+    return c
+
+
+a, b, c = torch.randn(17), torch.randn(17), torch.empty(17)
+compiled = add_relu_cpu.compile(
+    a, b, c, config=RunConfig(strategy=ir.OptimizationStrategy.CPUSVE)
+)
+compiled(a, b, c)
+assert torch.equal(c, torch.relu(a + b))
+```
+
+This uses the imports from the CPU compilation examples above and needs a C
+compiler on the host performing the compile. Compile explicit SVE libraries on
+the login node before running on compute nodes without a compiler.
+
+### Optional loop blocking
+
+`SVETargetConfig(loop_block_size=128, restrict_writes=True)` enables an optional
+portable C tuning path. Full blocks use a fixed-trip-count inner loop, followed
+by the ordinary runtime-bounded tail. The C compiler still generates the vector
+instructions; no SVE intrinsics or relaxed floating-point flags are introduced.
+Tiles smaller than the block size keep one ordinary loop. Both settings default
+to disabled because useful block sizes depend on the CPU and working-set size;
+measure the generated kernel and the complete callable separately.
+
+`restrict_writes=True` qualifies writable parameters with C `restrict`.
+The CPU callable already enforces the required contract: writable buffers must
+be disjoint from every other argument, while read-only inputs may alias each
+other. Direct callers of the generated C kernel must also honor this contract
+when enabling the option. Blocking alone does not impose an aliasing promise.
+`loop_block_size` accepts zero (disabled) or powers of two from 16 through 1024.
+The selected settings are recorded in the kernel JSON configuration.
+
+`prefetch_distance=1024` with `loop_block_size=128` additionally emits bounded
+read prefetches 1024 FP32 elements (4096 bytes) ahead of each block. Only windows
+actually loaded from read-only parameters are hinted, including their static
+offsets; duplicate windows are hinted once. The guard `n - block > distance`
+keeps every hinted address inside the load window, including partial-length
+calls. Writable parameters are not prefetched. This uses GCC/Clang
+`__builtin_prefetch(..., 0, 3)` and is disabled by default. Its usefulness depends
+on the CPU, working set, and operator, so measure it before selecting a target.
+
 ## Target Configuration
 
 `SVETargetConfig` (frozen dataclass):
@@ -161,6 +266,11 @@ config records.
 | `opt_level` | `"-O3"` | Optimization flag |
 | `interleave` | `False` | `interleave(enable)` instead of `interleave(disable)` in the pragma |
 | `streaming` | `False` | Mark kernels `__arm_streaming` (SME hook) |
+| `loop_block_size` | `0` | Fixed inner-loop trip count; zero disables blocking |
+| `restrict_writes` | `False` | Qualify writable pointers with `restrict`; requires disjoint writable buffers |
+| `prefetch_distance` | `0` | Read-only window lookahead in FP32 elements; nonnegative int64, requires blocking |
+| `row_sum_accumulators` | `64` | Independent reduction chains; powers of two 1–256; 1 preserves input order |
+| `row_sum_acc_dtype` | `"float64"` | Internal RowSum accumulation precision; also accepts `"float32"`; tensors remain FP32 |
 
 `SVETargetConfig.native()` sets `compiler="cc"`, `march="native"`, and
 `vector_bits=None`. It is intended for compiling and running on the same host.
@@ -184,15 +294,79 @@ lower the length per thread for 128/256-bit experiments.
 | `n` | Tile length; the value to pass as the trailing `int64_t n` argument |
 | `compiler` / `flags` | Compiler driver and flags from `SVETargetConfig` |
 | `streaming` | Whether the kernel is `__arm_streaming` |
+| `loop_block_size` / `restrict_writes` | Optional blocking and writable-pointer aliasing settings |
+| `prefetch_distance` | Optional bounded input-prefetch lookahead in FP32 elements |
 | `return_indices` | Parameter indices aliased by the IR return values, in order |
+| `operation` / `row_sum_accumulators` / `row_sum_acc_dtype` | RowSum-only reduction marker, effective accumulator count, and internal precision |
+
+## Single-row RowSum
+
+`tile.row_sum` additionally supports one full FP32 row: an input tensor `[1, N]`
+is loaded at `[0, 0]`, reduced using a `tile.create` scratch tile, and stored to
+a distinct output `[1, 1]` at `[0, 0]`. The scratch argument remains part of the
+existing IR API; CPU code uses private accumulators rather than allocating that
+NPU scratch tile. This initial path accepts one input, one output, and exactly
+one reduction. Multi-row reductions, subwindows, and surrounding arithmetic are
+not supported yet. Element-wise code remains one-dimensional.
+
+`row_sum_accumulators=64` (the default) distributes input across independent
+accumulators and combines them with an explicit balanced tree. Tiles shorter
+than this count use an ordered scalar loop. Counts must be powers of two from
+1 through 256. Internal accumulation defaults to `row_sum_acc_dtype="float64"`
+for accuracy, with a final conversion to FP32; inputs and outputs stay FP32.
+Select `row_sum_acc_dtype="float32"` for FP32 intermediate rounding. Combining
+that setting with `row_sum_accumulators=1` gives the naive input-order FP32
+reference. FP64 accumulation can cost more for cache-resident inputs, so measure
+both speed and numerical error when selecting a target.
+
+No global fast-math option is used. Grouping and accumulator precision affect
+rounding, cancellation, and intermediate overflow; results are not promised
+bit-identical to Torch or sequential FP32 accumulation. FP64 reduces error but
+is not an exact summation algorithm for arbitrary FP32 inputs. Check against a
+high-precision reference as well as timing. NaNs propagate; opposite infinities
+produce NaN; a zero-length direct C prefix writes positive zero. The high-level
+RowSum input must have positive length.
+
+The C ABI keeps the final `n` argument as the number of input elements to sum;
+direct calls may process `0 <= n <= N`. Runtime calls always process the full
+row. The checked dispatcher compares complete matrix shapes, including rejecting
+`[N, 1]` in place of `[1, N]`, and computes overlap ranges from all dimensions.
+An older optional native module falls back to Python checks for matrices until
+rebuilt, while continuing to serve its original vector calls.
+
+Element-wise loop blocking and input-prefetch options are rejected for RowSum;
+they do not yet describe a reduction loop's scheduling. Streaming kernels are
+also rejected for this initial RowSum path.
+
+For example, summing the integers 1 through 17:
+
+```python
+@pl.jit.incore
+def row_sum_cpu(
+    a: pl.Tensor[[1, 17], pl.FP32], c: pl.Out[pl.Tensor[[1, 1], pl.FP32]],
+) -> pl.Tensor[[1, 1], pl.FP32]:
+    x = pl.load(a, [0, 0], [1, 17])
+    scratch = pl.create_tile([1, 17], pl.FP32)
+    c = pl.store(pl.row_sum(x, scratch), [0, 0], c)
+    return c
+
+
+a = torch.arange(1, 18, dtype=torch.float32).reshape(1, 17)
+c = torch.empty(1, 1)
+compiled = row_sum_cpu.compile(
+    a, c, config=RunConfig(strategy=ir.OptimizationStrategy.CPUSVE)
+)
+compiled(a, c)
+assert c.item() == 153
+```
 
 ## Current Limits
 
 Unsupported IR raises `ValueError` that names the function and the construct:
 
-- dtype other than FP32, tensors of rank other than 1, or dynamic shapes
+- dtype other than FP32, dynamic shapes, or shapes outside the supported vector/RowSum paths
 - partially valid tiles (`valid_shape != shape`) and windows outside the tensor
-- operators other than load, store, and the four binary ops above
+- operators outside load/store, ReLU, the four binary ops, and the narrow RowSum pattern above
 - control flow (`for`/`if`), scalar parameters, and non-InCore functions
 - a load from a tensor that an earlier store in the same function wrote
 - two stores to one output at different, overlapping windows, because the fused

@@ -10,11 +10,15 @@
 """Compile and call the straight-line CPU kernels emitted by SVE codegen."""
 
 import ctypes
+import importlib
 import json
+import math
 import os
 import platform
 import subprocess
 import uuid
+import warnings
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +26,37 @@ from pypto.pypto_core import ir as _ir
 
 from . import sve_codegen
 from .pass_manager import PassDumpLevel
+
+
+@cache
+def _sve_libc() -> ctypes.CDLL:
+    """Prepare process-wide function objects, retaining live per-call queries."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.getauxval.argtypes = [ctypes.c_ulong]
+    libc.getauxval.restype = ctypes.c_ulong
+    libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    libc.prctl.restype = ctypes.c_int
+    return libc
+
+
+@cache
+def _native_cpu_runtime(torch_version: str) -> Any:
+    """Load only a native dispatcher built for the current Torch wheel."""
+    try:
+        module = importlib.import_module("pypto.ir._cpu_runtime")
+    except ModuleNotFoundError as error:
+        if error.name == "pypto.ir._cpu_runtime":
+            return None
+        raise
+    except ImportError as error:
+        warnings.warn(f"CPU native dispatch is unavailable: {error}", RuntimeWarning, stacklevel=2)
+        return None
+    if getattr(module, "torch_version", None) != torch_version:
+        warnings.warn(
+            "CPU native dispatch needs rebuilding for this Torch version", RuntimeWarning, stacklevel=2
+        )
+        return None
+    return module
 
 
 def _check_execution_target(target: sve_codegen.SVETargetConfig) -> None:
@@ -34,9 +69,7 @@ def _check_execution_target(target: sve_codegen.SVETargetConfig) -> None:
         raise ValueError("CPU runtime supports non-streaming armv8.2-a+sve; other targets are source-only")
     if platform.system() != "Linux" or platform.machine() not in ("aarch64", "arm64"):
         raise RuntimeError(f"Cannot execute {target.march} on {platform.system()} {platform.machine()}")
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.getauxval.argtypes = [ctypes.c_ulong]
-    libc.getauxval.restype = ctypes.c_ulong
+    libc = _sve_libc()
     if not libc.getauxval(16) & (1 << 22):
         raise RuntimeError("CPU runtime requires SVE, but Linux HWCAP reports no SVE support")
     if target.vector_bits is not None:
@@ -50,7 +83,7 @@ class CPUCompiledProgram:
 
     Full calls supply every parameter and return None. Omitting Out parameters
     allocates CPU tensors and returns the IR's return aliases in declared order.
-    All tensors are contiguous, one-dimensional CPU float32 tensors. Writes
+    All tensors are contiguous CPU float32 vectors or single-row matrices. Writes
     must not overlap other parameters because fused loops reorder tile accesses.
     """
 
@@ -76,7 +109,7 @@ class CPUCompiledProgram:
         self._input_count = sum(not is_out for is_out in self._is_out)
         self._return_indices = tuple(config["return_indices"])
         self._n = config["n"]
-        self._buffer_bytes = tuple(shape[0] * ctypes.sizeof(ctypes.c_float) for shape in self._shapes)
+        self._buffer_bytes = tuple(math.prod(shape) * ctypes.sizeof(ctypes.c_float) for shape in self._shapes)
         # The validation plan is immutable; tensor metadata and addresses are
         # deliberately NOT cached, since resize_/set_ can change the same object.
         self._overlap_pairs = tuple(
@@ -91,6 +124,29 @@ class CPUCompiledProgram:
         # no per-argument cast()/POINTER object is needed on the hot path.
         self._kernel.argtypes = [ctypes.c_void_p] * len(self._names) + [ctypes.c_int64]
         self._kernel.restype = None
+        self._native_dispatch: Any = None
+        native = _native_cpu_runtime(str(torch.__version__))
+        matrix_shapes = any(len(shape) != 1 for shape in self._shapes)
+        # Older optional modules still serve the unchanged vector ABI. Matrix
+        # calls use checked Python dispatch until a shape-aware module is built.
+        native_supports_shapes = not matrix_shapes or getattr(native, "supports_row_matrices", False)
+        if native is not None and native_supports_shapes and 1 <= len(self._names) <= 8:
+            _check_execution_target(self._target)
+            address = ctypes.cast(self._kernel, ctypes.c_void_p).value
+            native_args = (
+                address,
+                self._library,
+                list(self._names),
+                [math.prod(shape) for shape in self._shapes],
+                list(self._overlap_pairs),
+                self._n,
+                self._target.vector_bits or 0,
+                self._target.march != "native",
+            )
+            if matrix_shapes:
+                self._native_dispatch = native.NativeCPUProgram(*native_args, [list(s) for s in self._shapes])
+            else:
+                self._native_dispatch = native.NativeCPUProgram(*native_args)
 
     def __str__(self) -> str:
         return self.output_dir
@@ -99,6 +155,14 @@ class CPUCompiledProgram:
         return self.output_dir
 
     def __call__(self, *args: Any, config: Any = None) -> Any:
+        if (
+            self._native_dispatch is not None
+            and len(args) == len(self._names)
+            and (config is None or config.device_id == 0)
+        ):
+            result = self._native_dispatch(*args)
+            if result is not NotImplemented:
+                return result
         # Validate per call: Linux SVE vector length is thread-local and mutable.
         if self._target.march != "native":
             _check_execution_target(self._target)
@@ -121,7 +185,7 @@ class CPUCompiledProgram:
         for name, shape, tensor in zip(self._names, self._shapes, tensors):
             if not isinstance(tensor, self._tensor_type):
                 raise TypeError(f"Parameter '{name}' requires a torch.Tensor, got {type(tensor).__name__}")
-            if tensor.device.type != "cpu" or tensor.dtype != self._fp32:
+            if not tensor.is_cpu or tensor.dtype != self._fp32:
                 raise ValueError(
                     f"Parameter '{name}' requires CPU float32, got {tensor.device} {tensor.dtype}"
                 )

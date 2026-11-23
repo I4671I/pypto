@@ -15,13 +15,14 @@ import platform
 import re
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import numpy as np
 import pypto.language as pl
 import pytest
 import torch
 from pypto import CacheConfig, ir
-from pypto.ir import sve_codegen
+from pypto.ir import cpu_program, sve_codegen
 from pypto.ir.cpu_program import _check_execution_target
 from pypto.pypto_core import backend, passes
 from pypto.runtime import RunConfig
@@ -50,6 +51,549 @@ def _lower(program):
     # sve_codegen.lower never configures an NPU backend; the autouse
     # _reset_backend_singleton fixture guarantees none is left over either.
     return sve_codegen.lower(program)
+
+
+def _basic_program(n: int, kind: str):
+    if kind == "copy":
+
+        @pl.program
+        class Copy:
+            @pl.function(type=pl.FunctionType.InCore)
+            def copy(
+                self,
+                a: pl.Tensor[[n], pl.FP32],
+                c: pl.Out[pl.Tensor[[n], pl.FP32]],
+            ) -> pl.Tensor[[n], pl.FP32]:
+                x = pl.load(a, [0], [n])
+                c = pl.store(x, [0], c)
+                return c
+
+        return Copy
+    if kind == "sub":
+
+        @pl.program
+        class Sub:
+            @pl.function(type=pl.FunctionType.InCore)
+            def sub(
+                self,
+                a: pl.Tensor[[n], pl.FP32],
+                b: pl.Tensor[[n], pl.FP32],
+                c: pl.Out[pl.Tensor[[n], pl.FP32]],
+            ) -> pl.Tensor[[n], pl.FP32]:
+                x = pl.load(a, [0], [n])
+                y = pl.load(b, [0], [n])
+                c = pl.store(pl.sub(x, y), [0], c)
+                return c
+
+        return Sub
+    if kind == "mul":
+
+        @pl.program
+        class Mul:
+            @pl.function(type=pl.FunctionType.InCore)
+            def mul(
+                self,
+                a: pl.Tensor[[n], pl.FP32],
+                b: pl.Tensor[[n], pl.FP32],
+                c: pl.Out[pl.Tensor[[n], pl.FP32]],
+            ) -> pl.Tensor[[n], pl.FP32]:
+                x = pl.load(a, [0], [n])
+                y = pl.load(b, [0], [n])
+                c = pl.store(pl.mul(x, y), [0], c)
+                return c
+
+        return Mul
+
+    @pl.program
+    class Div:
+        @pl.function(type=pl.FunctionType.InCore)
+        def div(
+            self,
+            a: pl.Tensor[[n], pl.FP32],
+            b: pl.Tensor[[n], pl.FP32],
+            c: pl.Out[pl.Tensor[[n], pl.FP32]],
+        ) -> pl.Tensor[[n], pl.FP32]:
+            x = pl.load(a, [0], [n])
+            y = pl.load(b, [0], [n])
+            c = pl.store(pl.div(x, y), [0], c)
+            return c
+
+    return Div
+
+
+@pytest.mark.parametrize("kind", ["copy", "sub", "mul", "div"])
+@pytest.mark.parametrize("n", [1, 15, 16, 17, 31, 32, 33, 129, 513, 1000, 1025, 2049])
+@pytest.mark.parametrize("block,distance", [(0, 0), (128, 1024), (64, 512), (128, 256)])
+def test_basic_ops_independent_fp32_results_tails_and_checks(tmp_path, kind, n, block, distance):
+    target = sve_codegen.SVETargetConfig(
+        compiler="cc",
+        march="native",
+        vector_bits=None,
+        loop_block_size=block,
+        restrict_writes=bool(block),
+        prefetch_distance=distance,
+    )
+    compiled = ir.compile(
+        _basic_program(n, kind),
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        cpu_target=target,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    patterns = np.array(
+        [
+            0,
+            0x80000000,
+            1,
+            0x80000001,
+            0x007FFFFF,
+            0x00800000,
+            0x7F7FFFFF,
+            0xFF7FFFFF,
+            0x7F800000,
+            0xFF800000,
+            0x7FC00001,
+            0xFFC00001,
+            0x3F800000,
+            0xBF800000,
+            0x40000000,
+            0x3EAAAAAB,
+        ],
+        dtype=np.uint32,
+    ).view(np.float32)
+    a_values = np.resize(patterns, n).copy()
+    b_values = np.resize(np.roll(patterns, 5), n).copy()
+    a = torch.from_numpy(np.concatenate((np.zeros(1, dtype=np.float32), a_values)))[1:]
+    b = torch.from_numpy(b_values)
+    storage = torch.full((n + 2,), -12345.0)
+    c = storage[1 : n + 1]
+    inputs = (a,) if kind == "copy" else (a, b)
+    with np.errstate(all="ignore"):
+        reference = {
+            "copy": lambda: a_values.copy(),
+            "sub": lambda: a_values - b_values,
+            "mul": lambda: a_values * b_values,
+            "div": lambda: a_values / b_values,
+        }[kind]()
+    expected = torch.from_numpy(reference)
+    original = [x.view(torch.int32).clone() for x in inputs]
+
+    def check(actual, wanted):
+        if kind == "copy":
+            assert torch.equal(actual.view(torch.int32), wanted.view(torch.int32))
+        else:
+            nan = torch.isnan(wanted)
+            assert torch.equal(torch.isnan(actual), nan)
+            assert torch.equal(actual[~nan].view(torch.int32), wanted[~nan].view(torch.int32))
+
+    # Exercise the installed native dispatcher and the checked Python path.
+    installed = compiled._native_dispatch
+    for dispatch in (installed, None):
+        compiled._native_dispatch = dispatch
+        compiled(*inputs, c)
+        check(c, expected)
+        allocated = compiled(*inputs)
+        assert isinstance(allocated, torch.Tensor)
+        check(allocated, expected)
+        with pytest.raises(ValueError, match="overlaps"):
+            compiled(*inputs, a)
+        with pytest.raises(ValueError, match="shape"):
+            compiled(*inputs, torch.empty(n + 1))
+        with pytest.raises(ValueError, match="float32"):
+            compiled(*inputs, c.double())
+        with pytest.raises(ValueError, match="requires_grad"):
+            compiled(*inputs, c.clone().requires_grad_())
+    for count in sorted({0, 1, min(15, n), min(16, n), min(17, n), n - 1, n}):
+        storage.fill_(-12345.0)
+        compiled._kernel(*(x.data_ptr() for x in inputs), c.data_ptr(), count)
+        check(c[:count], expected[:count])
+        assert torch.all(c[count:] == -12345.0)
+        assert storage[0].item() == -12345.0 and storage[-1].item() == -12345.0
+    for value, before in zip(inputs, original):
+        assert torch.equal(value.view(torch.int32), before)
+
+
+def _row_sum(n: int, rows: int = 1, offset: int = 0):
+    @pl.program
+    class RowSum:
+        @pl.function(type=pl.FunctionType.InCore)
+        def row_sum(
+            self,
+            a: pl.Tensor[[rows, n + offset], pl.FP32],
+            c: pl.Out[pl.Tensor[[rows, 1], pl.FP32]],
+        ) -> pl.Tensor[[rows, 1], pl.FP32]:
+            x = pl.load(a, [0, offset], [rows, n])
+            scratch = pl.create_tile([rows, n], pl.FP32)
+            c = pl.store(pl.row_sum(x, scratch), [0, 0], c)
+            return c
+
+    return RowSum
+
+
+@pytest.mark.parametrize("count", [1, 16, 64, 256])
+@pytest.mark.parametrize("n", [1, 17, 63, 64, 65, 257])
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_row_sum_integer_results_and_partial_prefix(tmp_path, n, count, precision):
+    target = sve_codegen.SVETargetConfig(
+        compiler="cc",
+        march="native",
+        vector_bits=None,
+        row_sum_accumulators=count,
+        row_sum_acc_dtype=precision,
+    )
+    compiled = ir.compile(
+        _row_sum(n),
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        cpu_target=target,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    a = torch.arange(1, n + 1, dtype=torch.float32).reshape(1, n)
+    storage = torch.full((3,), -12345.0)
+    c = storage[1:2].reshape(1, 1)
+    compiled(a, c)
+    assert c.item() == n * (n + 1) // 2
+    allocated = compiled(a)
+    assert isinstance(allocated, torch.Tensor)
+    assert allocated.shape == (1, 1)
+    assert torch.equal(allocated, c)
+    for length in sorted({0, 1, min(15, n), min(16, n), min(17, n), n - 1, n}):
+        compiled._kernel(a.data_ptr(), c.data_ptr(), length)
+        assert c.item() == length * (length + 1) // 2
+        assert storage[0].item() == -12345.0 and storage[2].item() == -12345.0
+
+
+@pytest.mark.parametrize("runtime", ["installed", "missing", "older"])
+def test_row_sum_checks_full_shapes_and_storage_on_every_call(tmp_path, monkeypatch, runtime):
+    if runtime != "installed":
+        module = None if runtime == "missing" else SimpleNamespace()
+        monkeypatch.setattr(cpu_program, "_native_cpu_runtime", lambda version: module)
+    compiled = ir.compile(
+        _row_sum(17),
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    a = torch.arange(1, 18, dtype=torch.float32).reshape(1, 17)
+    c = torch.empty(1, 1)
+    if runtime != "installed":
+        assert compiled._native_dispatch is None
+    compiled(a, c)
+    assert c.item() == 153
+    for bad in (a.reshape(17), a.reshape(17, 1), torch.empty(1, 34)[:, ::2]):
+        with pytest.raises(ValueError, match="shape"):
+            compiled(bad, c)
+    with pytest.raises(ValueError, match="shape"):
+        compiled(a, c.reshape(1))
+    with pytest.raises(ValueError, match="float32"):
+        compiled(a.double(), c)
+    with pytest.raises(ValueError, match="requires_grad"):
+        compiled(a.clone().requires_grad_(), c)
+    with pytest.raises(ValueError, match="overlaps"):
+        compiled(a, a[:, -1:])
+    a.resize_(17, 1)
+    with pytest.raises(ValueError, match="shape"):
+        compiled(a, c)
+    replacement = torch.full((1, 17), 2.0)
+    a.set_(replacement.untyped_storage(), 0, (1, 17), (17, 1))
+    compiled(a, c)
+    assert c.item() == 34
+    native = compiled._native_dispatch
+    if native is not None:
+        del compiled
+        native(a, c)
+        assert c.item() == 34
+
+
+def test_row_sum_jit_and_nonfinite_values(tmp_path):
+    @pl.jit.incore
+    def row_sum(
+        a: pl.Tensor[[1, 257], pl.FP32],
+        c: pl.Out[pl.Tensor[[1, 1], pl.FP32]],
+    ) -> pl.Tensor[[1, 1], pl.FP32]:
+        x = pl.load(a, [0, 0], [1, 257])
+        scratch = pl.create_tile([1, 257], pl.FP32)
+        c = pl.store(pl.row_sum(x, scratch), [0, 0], c)
+        return c
+
+    a, c = torch.zeros(1, 257), torch.empty(1, 1)
+    compiled = row_sum.compile(
+        a, c, config=RunConfig(strategy=ir.OptimizationStrategy.CPUSVE, save_kernels_dir=str(tmp_path))
+    )
+    for index in (0, 16, 63, 64, 256):
+        a.zero_()
+        a[0, index] = float("nan")
+        compiled(a, c)
+        assert torch.isnan(c).item()
+    a.zero_()
+    a[0, 0] = float("inf")
+    compiled(a, c)
+    assert c.item() == float("inf")
+    a[0, 256] = -float("inf")
+    compiled(a, c)
+    assert torch.isnan(c).item()
+    a.fill_(-0.0)
+    compiled(a, c)
+    assert c.item() == 0 and not torch.signbit(c).item()
+
+
+def test_row_sum_codegen_contract_and_rejections():
+    files = sve_codegen.generate(_lower(_row_sum(257)))
+    config = json.loads(files["kernels/sve/row_sum.json"])
+    assert [p["shape"] for p in config["params"]] == [[1, 257], [1, 1]]
+    assert config["n"] == 257 and config["return_indices"] == [1]
+    assert config["operation"] == "row_sum" and config["row_sum_accumulators"] == 64
+    assert config["row_sum_acc_dtype"] == "float64"
+    with pytest.raises(ValueError, match="single row"):
+        sve_codegen.generate(_lower(_row_sum(17, rows=2)))
+    with pytest.raises(ValueError, match="full input row"):
+        sve_codegen.generate(_lower(_row_sum(17, offset=1)))
+    with pytest.raises(ValueError, match="blocking/prefetch"):
+        sve_codegen.generate(_lower(_row_sum(17)), sve_codegen.SVETargetConfig(loop_block_size=128))
+    for bad in (0, 3, 512, True):
+        with pytest.raises(ValueError, match="row_sum_accumulators"):
+            sve_codegen.SVETargetConfig(row_sum_accumulators=bad)
+    with pytest.raises(ValueError, match="row_sum_acc_dtype"):
+        sve_codegen.SVETargetConfig(row_sum_acc_dtype="float16")
+    with pytest.raises(ValueError, match="non-streaming"):
+        sve_codegen.generate(
+            _lower(_row_sum(17)), sve_codegen.SVETargetConfig(streaming=True, march="armv9-a+sme")
+        )
+
+
+def test_row_sum_fp64_accumulation_recovers_small_terms(tmp_path):
+    target = sve_codegen.SVETargetConfig(
+        compiler="cc", march="native", vector_bits=None, row_sum_acc_dtype="float64"
+    )
+    compiled = ir.compile(
+        _row_sum(257),
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        cpu_target=target,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    a, c = torch.ones(1, 257), torch.empty(1, 1)
+    a[0, 0], a[0, -1] = 1e8, -1e8
+    compiled(a, c)
+    assert c.item() == 255
+    # Subnormal FP32 inputs survive widening and the final narrowing.
+    a.fill_(torch.finfo(torch.float32).smallest_normal / 2)
+    compiled(a, c)
+    assert c.item() == 257 * torch.finfo(torch.float32).smallest_normal / 2
+
+
+def test_row_sum_output_first_and_reserved_identifiers(tmp_path):
+    @pl.program
+    class Reordered:
+        @pl.function(type=pl.FunctionType.InCore)
+        def row_sum(
+            self,
+            sum: pl.Out[pl.Tensor[[1, 1], pl.FP32]],
+            partial: pl.Tensor[[1, 17], pl.FP32],
+        ) -> pl.Tensor[[1, 1], pl.FP32]:
+            x = pl.load(partial, [0, 0], [1, 17])
+            scratch = pl.create_tile([1, 17], pl.FP32)
+            sum = pl.store(pl.row_sum(x, scratch), [0, 0], sum)
+            return sum
+
+    compiled = ir.compile(
+        Reordered,
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    a, c = torch.ones(1, 17), torch.empty(1, 1)
+    compiled(c, a)
+    assert c.item() == 17
+    allocated = compiled(a)
+    assert isinstance(allocated, torch.Tensor) and allocated.item() == 17
+
+
+def _relu_program(n: int, fused: bool):
+    if fused:
+
+        @pl.program
+        class AddReLU:
+            @pl.function(type=pl.FunctionType.InCore)
+            def add_relu(
+                self,
+                a: pl.Tensor[[n], pl.FP32],
+                b: pl.Tensor[[n], pl.FP32],
+                c: pl.Out[pl.Tensor[[n], pl.FP32]],
+            ) -> pl.Tensor[[n], pl.FP32]:
+                x = pl.load(a, [0], [n])
+                y = pl.load(b, [0], [n])
+                result = pl.relu(pl.add(x, y))
+                c = pl.store(result, [0], c)
+                return c
+
+        return AddReLU
+
+    @pl.program
+    class ReLU:
+        @pl.function(type=pl.FunctionType.InCore)
+        def relu(
+            self,
+            a: pl.Tensor[[n], pl.FP32],
+            c: pl.Out[pl.Tensor[[n], pl.FP32]],
+        ) -> pl.Tensor[[n], pl.FP32]:
+            x = pl.load(a, [0], [n])
+            c = pl.store(pl.relu(x), [0], c)
+            return c
+
+    return ReLU
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_relu_codegen_fuses_without_temporary_arrays(fused):
+    name = "add_relu" if fused else "relu"
+    files = sve_codegen.generate(_lower(_relu_program(17, fused)))
+    source = files[f"kernels/sve/{name}.c"]
+    assert source.count("static inline float pypto_cpu_relu(") == 1
+    assert source.count("for (int64_t i") == 1
+    expression = "a[i] + b[i]" if fused else "a[i]"
+    assert f"c[i] = pypto_cpu_relu({expression});" in source
+    assert "malloc" not in source
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("block_size", [0, 128])
+@pytest.mark.parametrize("n", [1, 15, 16, 17, 31, 32, 33, 127, 128, 129, 1000])
+def test_relu_cpu_results_and_partial_tail(tmp_path, n, block_size, fused):
+    target = sve_codegen.SVETargetConfig(
+        compiler="cc",
+        march="native",
+        vector_bits=None,
+        loop_block_size=block_size,
+        restrict_writes=bool(block_size),
+    )
+    compiled = ir.compile(
+        _relu_program(n, fused),
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        cpu_target=target,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    patterns = np.array(
+        [
+            0,
+            0x80000000,
+            1,
+            0x80000001,
+            0x007FFFFF,
+            0x00800000,
+            0x7F7FFFFF,
+            0xFF7FFFFF,
+            0x7F800000,
+            0xFF800000,
+            0x7FC00001,
+            0xFFC00001,
+            0x3F800000,
+            0xBF800000,
+        ],
+        dtype=np.uint32,
+    ).view(np.float32)
+    input_values = np.resize(patterns, n).copy()
+    a = torch.from_numpy(np.concatenate((np.zeros(1, dtype=np.float32), input_values)))[1:]
+    b = torch.zeros_like(a)
+    storage = torch.full((n + 33,), -12345.0)
+    c = storage[1 : n + 1]
+    inputs = (a, b) if fused else (a,)
+    # An FP32 add can change -0 + +0 to +0; the reference rounds before ReLU.
+    preactivation = (input_values + np.float32(0)) if fused else input_values
+    expected = torch.from_numpy(np.where(preactivation < 0, np.float32(0), preactivation))
+    mask = torch.isnan(expected)
+    compiled(*inputs, c)
+    assert torch.equal(torch.isnan(c), mask)
+    assert torch.equal(c[~mask].view(torch.int32), expected[~mask].view(torch.int32))
+    assert torch.all(storage[n + 1 :] == -12345.0)
+    for count in sorted({0, 1, 15, 16, 17, 127, 128, 129, n}):
+        if count > n:
+            continue
+        storage.fill_(-12345.0)
+        compiled._kernel(*(x.data_ptr() for x in inputs), c.data_ptr(), count)
+        assert torch.equal(torch.isnan(c[:count]), mask[:count])
+        valid = ~mask[:count]
+        assert torch.equal(c[:count][valid].view(torch.int32), expected[:count][valid].view(torch.int32))
+        assert torch.all(storage[count + 1 :] == -12345.0)
+        assert storage[0] == -12345.0
+    # Allocating and preallocated-output calls must implement the same math.
+    allocated = compiled(*inputs)
+    assert isinstance(allocated, torch.Tensor)
+    assert torch.equal(torch.isnan(allocated), mask)
+    assert torch.equal(allocated[~mask].view(torch.int32), expected[~mask].view(torch.int32))
+    with pytest.raises(ValueError, match="overlap"):
+        compiled(*inputs, a)
+
+
+def test_relu_jit_and_helper_identifier_collision(tmp_path):
+    @pl.jit.incore
+    def shifted_relu(
+        pypto_cpu_relu: pl.Tensor[[130], pl.FP32],
+        c: pl.Out[pl.Tensor[[129], pl.FP32]],
+    ) -> pl.Tensor[[129], pl.FP32]:
+        x = pl.load(pypto_cpu_relu, [1], [129])
+        c = pl.store(pl.relu(x), [0], c)
+        return c
+
+    a, c = torch.randn(130), torch.empty(129)
+    config = RunConfig(strategy=ir.OptimizationStrategy.CPUSVE, save_kernels_dir=str(tmp_path))
+    compiled = shifted_relu.compile(a, c, config=config)
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    compiled(a, c)
+    assert torch.equal(c, torch.relu(a[1:]))
+    shifted_relu(a, c, config=config)
+    assert torch.equal(c, torch.relu(a[1:]))
+
+
+@pytest.mark.parametrize("block_size", [0, 128])
+def test_relu_result_can_be_reused_and_chained(tmp_path, block_size):
+    @pl.program
+    class Reused:
+        @pl.function(type=pl.FunctionType.InCore)
+        def reused(
+            self,
+            a: pl.Tensor[[130], pl.FP32],
+            b: pl.Tensor[[129], pl.FP32],
+            c: pl.Out[pl.Tensor[[129], pl.FP32]],
+            d: pl.Out[pl.Tensor[[129], pl.FP32]],
+        ) -> tuple[pl.Tensor[[129], pl.FP32], pl.Tensor[[129], pl.FP32]]:
+            x = pl.load(a, [1], [129])
+            y = pl.load(b, [0], [129])
+            positive = pl.relu(x)
+            shifted = pl.add(positive, y)
+            c = pl.store(positive, [0], c)
+            d = pl.store(shifted, [0], d)
+            return c, d
+
+    target = sve_codegen.SVETargetConfig(
+        compiler="cc",
+        march="native",
+        vector_bits=None,
+        loop_block_size=block_size,
+        restrict_writes=bool(block_size),
+    )
+    compiled = ir.compile(
+        Reused,
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        cpu_target=target,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    a, b, c, d = torch.randn(130), torch.randn(129), torch.empty(129), torch.empty(129)
+    compiled(a, b, c, d)
+    reference = torch.relu(a[1:])
+    assert torch.equal(c, reference)
+    assert torch.equal(d, reference + b)
+    allocated = compiled(a, b)
+    assert isinstance(allocated, tuple)
+    assert torch.equal(allocated[0], reference)
+    assert torch.equal(allocated[1], reference + b)
 
 
 def test_vector_add_matches_reference_kernel():
@@ -86,6 +630,230 @@ def test_build_config_records_target_and_signature():
         ("b", "In", "fp32", [16]),
         ("c", "Out", "fp32", [16]),
     ]
+
+
+@pytest.mark.parametrize("block_size", [-1, 1, 17, 2048, True, 128.0])
+def test_loop_block_size_rejects_invalid_settings(block_size):
+    with pytest.raises(ValueError, match="loop_block_size"):
+        sve_codegen.SVETargetConfig(loop_block_size=block_size)
+
+
+@pytest.mark.parametrize("restrict_writes", ["yes", 1, None])
+def test_restrict_writes_requires_boolean(restrict_writes):
+    with pytest.raises(ValueError, match="restrict_writes"):
+        sve_codegen.SVETargetConfig(restrict_writes=restrict_writes)
+
+
+@pytest.mark.parametrize("distance", [-1, True, 1.5, 2**63])
+def test_prefetch_distance_rejects_invalid_values(distance):
+    with pytest.raises(ValueError, match="prefetch_distance"):
+        sve_codegen.SVETargetConfig(loop_block_size=128, prefetch_distance=distance)
+
+
+def test_prefetch_requires_blocking_and_hints_only_loaded_inputs():
+    with pytest.raises(ValueError, match="requires a nonzero loop_block_size"):
+        sve_codegen.SVETargetConfig(prefetch_distance=1024)
+    target = sve_codegen.SVETargetConfig(loop_block_size=128, prefetch_distance=256)
+    files = sve_codegen.generate(_lower(_vector_add(1000)), target)
+    source = files["kernels/sve/vector_add.c"]
+    assert source.count("__builtin_prefetch") == 2
+    assert "__builtin_prefetch(a + block + 256, 0, 3)" in source
+    assert "__builtin_prefetch(b + block + 256, 0, 3)" in source
+    assert "__builtin_prefetch(c" not in source
+    assert json.loads(files["kernels/sve/vector_add.json"])["prefetch_distance"] == 256
+
+
+def test_prefetched_window_keeps_offsets_and_partial_lengths(tmp_path):
+    @pl.program
+    class Window:
+        @pl.function(type=pl.FunctionType.InCore)
+        def window(
+            self,
+            a: pl.Tensor[[1033], pl.FP32],
+            c: pl.Out[pl.Tensor[[1041], pl.FP32]],
+        ) -> pl.Tensor[[1041], pl.FP32]:
+            x = pl.load(a, [8], [1025])
+            c = pl.store(pl.relu(x), [16], c)
+            return c
+
+    target = sve_codegen.SVETargetConfig(
+        compiler="cc",
+        march="native",
+        vector_bits=None,
+        loop_block_size=128,
+        restrict_writes=True,
+        prefetch_distance=1024,
+    )
+    files = sve_codegen.generate(_lower(Window), target)
+    assert "__builtin_prefetch(a + block + 1024 + 8, 0, 3)" in files["kernels/sve/window.c"]
+    compiled = ir.compile(
+        Window,
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        cpu_target=target,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    a, c = torch.randn(1033), torch.full((1041,), -12345.0)
+    before = a.clone()
+    expected = torch.relu(a[8:])
+    compiled(a, c)
+    assert torch.equal(c[16:], expected)
+    for count in (0, 1, 16, 127, 128, 129, 256, 1024, 1025):
+        c.fill_(-12345.0)
+        compiled._kernel(a.data_ptr(), c.data_ptr(), count)
+        assert torch.all(c[:16] == -12345.0)
+        assert torch.equal(c[16 : 16 + count], expected[:count])
+        assert torch.all(c[16 + count :] == -12345.0)
+    assert torch.equal(a, before)
+
+
+def test_prefetch_deduplicates_read_windows_and_skips_inout(tmp_path):
+    @pl.program
+    class Accumulate:
+        @pl.function(type=pl.FunctionType.InCore)
+        def accumulate(
+            self,
+            a: pl.Tensor[[129], pl.FP32],
+            c: pl.InOut[pl.Tensor[[129], pl.FP32]],
+        ) -> pl.Tensor[[129], pl.FP32]:
+            x = pl.load(a, [0], [129])
+            y = pl.load(a, [0], [129])
+            z = pl.load(c, [0], [129])
+            c = pl.store(pl.add(pl.add(x, y), z), [0], c)
+            return c
+
+    target = sve_codegen.SVETargetConfig(
+        compiler="cc",
+        march="native",
+        vector_bits=None,
+        loop_block_size=128,
+        restrict_writes=True,
+        prefetch_distance=16,
+    )
+    source = sve_codegen.generate(_lower(Accumulate), target)["kernels/sve/accumulate.c"]
+    # Two loads of the same read-only window need one hint; the loaded InOut
+    # buffer needs none, even though it is also read by the kernel.
+    assert source.count("__builtin_prefetch(") == 1
+    assert "__builtin_prefetch(a + block + 16, 0, 3)" in source
+    compiled = ir.compile(
+        Accumulate,
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        cpu_target=target,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    a, c = torch.randn(129), torch.randn(129)
+    expected = (a + a) + c
+    compiled(a, c)
+    assert torch.equal(c, expected)
+
+
+def test_optional_blocking_records_config_and_preserves_small_loop():
+    target = sve_codegen.SVETargetConfig(loop_block_size=128, restrict_writes=True)
+    files = sve_codegen.generate(_lower(_vector_add(1000)), target)
+    source = files["kernels/sve/vector_add.c"]
+    assert "float* a, float* b, float* restrict c" in source
+    assert "n - block >= 128" in source
+    assert "int64_t i = block; i < block + 128" in source
+    assert "int64_t i = block; i < n" in source
+    config = json.loads(files["kernels/sve/vector_add.json"])
+    assert config["loop_block_size"] == 128
+    assert config["restrict_writes"] is True
+    small = sve_codegen.generate(_lower(_vector_add(17)), target)["kernels/sve/vector_add.c"]
+    assert "int64_t block" not in small
+    assert "float* restrict c" in small
+
+
+@pytest.mark.parametrize("n", [17, 127, 128, 129, 1000])
+def test_blocked_cpu_kernel_handles_partial_lengths_and_shared_inputs(tmp_path, n):
+    target = sve_codegen.SVETargetConfig(
+        compiler="cc", march="native", vector_bits=None, loop_block_size=128, restrict_writes=True
+    )
+    compiled = ir.compile(
+        _vector_add(n),
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        cpu_target=target,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    # Offset views exercise unaligned addresses. The guard after the logical
+    # output also detects writes from an incorrectly rounded-up final block.
+    a, b = torch.randn(n + 1)[1:], torch.randn(n + 1)[1:]
+    storage = torch.full((n + 33,), -12345.0)
+    c = storage[1 : n + 1]
+    compiled(a, b, c)
+    reference = a + b
+    assert torch.equal(c.view(torch.int32), reference.view(torch.int32))
+    assert torch.all(storage[n + 1 :] == -12345.0)
+    for count in sorted({0, 1, 15, 16, 17, 127, 128, 129, n}):
+        if count > n:
+            continue
+        storage.fill_(-12345.0)
+        compiled._kernel(a.data_ptr(), b.data_ptr(), c.data_ptr(), count)
+        assert torch.equal(c[:count].view(torch.int32), reference[:count].view(torch.int32))
+        assert torch.all(storage[count + 1 :] == -12345.0)
+        assert storage[0] == -12345.0
+    compiled(a, a, c)
+    assert torch.equal(c.view(torch.int32), (a + a).view(torch.int32))
+    with pytest.raises(ValueError, match="overlap"):
+        compiled(a, b, a)
+
+
+def test_blocked_multiple_stores_keep_offsets(tmp_path):
+    target = sve_codegen.SVETargetConfig(
+        compiler="cc", march="native", vector_bits=None, loop_block_size=16, restrict_writes=True
+    )
+    compiled = ir.compile(
+        _two_stores(16),
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        cpu_target=target,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    a, b, c = torch.randn(16), torch.randn(16), torch.empty(32)
+    compiled(a, b, c)
+    assert torch.equal(c[:16], a + b)
+    assert torch.equal(c[16:], a - b)
+
+
+def test_blocked_compound_ops_and_parameter_name_collision(tmp_path):
+    @pl.program
+    class Shifted:
+        @pl.function(type=pl.FunctionType.InCore)
+        def shifted(
+            self,
+            block: pl.Tensor[[130], pl.FP32],
+            b: pl.Tensor[[129], pl.FP32],
+            c: pl.Out[pl.Tensor[[129], pl.FP32]],
+        ) -> pl.Tensor[[129], pl.FP32]:
+            x = pl.tensor.slice(block, [129], [1])
+            y = pl.tensor.slice(b, [129], [0])
+            total = pl.add(x, y)
+            difference = pl.sub(total, y)
+            product = pl.mul(difference, y)
+            result = pl.div(product, y)
+            c = pl.tensor.assemble(c, result, [0])
+            return c
+
+    target = sve_codegen.SVETargetConfig(
+        compiler="cc", march="native", vector_bits=None, loop_block_size=128, restrict_writes=True
+    )
+    compiled = ir.compile(
+        Shifted,
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        cpu_target=target,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    a, b, c = torch.randn(130), torch.arange(1, 130, dtype=torch.float32), torch.empty(129)
+    compiled(a, b, c)
+    reference = (((a[1:] + b) - b) * b) / b
+    assert torch.equal(c.view(torch.int32), reference.view(torch.int32))
 
 
 def test_vector_length_agnostic_target_omits_vector_bits():
@@ -291,6 +1059,8 @@ def test_cpu_runtime_rejects_invalid_buffers(tmp_path):
         compiled(a, b, a)
     with pytest.raises(ValueError, match="float32"):
         compiled(a.double(), b, c)
+    with pytest.raises(ValueError, match="CPU float32"):
+        compiled(torch.empty(16, device="meta"), b, c)
     with pytest.raises(ValueError, match="contiguous"):
         compiled(torch.randn(32)[::2], b, c)
     with pytest.raises(ValueError, match="shape"):
@@ -460,6 +1230,10 @@ def test_cpu_return_order_and_compiler_error(tmp_path):
     difference, total = compiled(a, b)
     assert torch.equal(difference, a - b)
     assert torch.equal(total, a + b)
+    c, d = torch.empty_like(a), torch.empty_like(a)
+    assert compiled(a, b, c, d) is None
+    assert torch.equal(c, a + b)
+    assert torch.equal(d, a - b)
     with pytest.raises(RuntimeError, match="was not found"):
         ir.compile(
             _vector_add(16),
@@ -513,6 +1287,121 @@ def test_cpu_runtime_rejects_sve_before_execution_on_unsupported_host(tmp_path, 
             output_dir=str(tmp_path),
             dump_passes=False,
         )
+
+
+def test_cpu_sve_queries_reuse_bindings_but_recheck_mutable_results(monkeypatch):
+    """Caching the binding must not cache HWCAP or the current thread's VL."""
+    state = {"hwcap": 1 << 22, "vl": 64}
+    calls = {"load": 0, "hwcap": 0, "vl": 0}
+
+    def getauxval(option):
+        assert option == 16
+        calls["hwcap"] += 1
+        return state["hwcap"]
+
+    def prctl(option, *arguments):
+        assert option == 51 and arguments == (0, 0, 0, 0)
+        calls["vl"] += 1
+        return state["vl"]
+
+    libc = SimpleNamespace(getauxval=getauxval, prctl=prctl)
+
+    def load_library(name, *, use_errno):
+        assert name is None and use_errno
+        calls["load"] += 1
+        return libc
+
+    monkeypatch.setattr(cpu_program.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cpu_program.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(cpu_program.ctypes, "CDLL", load_library)
+    cpu_program._sve_libc.cache_clear()
+    try:
+        target = sve_codegen.SVETargetConfig()
+        _check_execution_target(target)
+        state["vl"] = 32
+        with pytest.raises(RuntimeError, match="VL does not match"):
+            _check_execution_target(target)
+        state["vl"] = -1
+        with pytest.raises(RuntimeError, match="VL does not match"):
+            _check_execution_target(target)
+        state["vl"] = 64 | (1 << 17)
+        _check_execution_target(target)  # PR_SVE_GET_VL includes flags above the length bits.
+        state["hwcap"] = 0
+        with pytest.raises(RuntimeError, match="no SVE support"):
+            _check_execution_target(target)
+        state["hwcap"] = 1 << 22
+        _check_execution_target(target)
+        assert calls == {"load": 1, "hwcap": 6, "vl": 5}
+    finally:
+        cpu_program._sve_libc.cache_clear()
+
+
+def test_cpu_native_target_does_not_initialize_sve_bindings(monkeypatch):
+    def unexpected_library(*args, **kwargs):
+        pytest.fail("A native target must not need the Linux SVE API")
+
+    monkeypatch.setattr(cpu_program.ctypes, "CDLL", unexpected_library)
+    _check_execution_target(sve_codegen.SVETargetConfig.native())
+
+
+def test_cpu_native_dispatch_keeps_library_alive(tmp_path):
+    compiled = ir.compile(
+        _vector_add(17),
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    native = compiled._native_dispatch
+    if native is None:
+        pytest.skip("Optional Torch CPU dispatch extension is not built")
+    a, b, c = (torch.randn(17) for _ in range(3))
+    del compiled
+    assert native(a, b, c) is None
+    assert torch.equal(c, a + b)
+
+
+def test_cpu_tensor_subclass_uses_checked_fallback(tmp_path):
+    class UserTensor(torch.Tensor):
+        pass
+
+    compiled = ir.compile(
+        _vector_add(17),
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    a = torch.arange(17, dtype=torch.float32).as_subclass(UserTensor)
+    b, c = torch.randn(17), torch.empty(17)
+    assert compiled(a, b, c) is None
+    assert torch.equal(c, a + b)
+
+
+def test_cpu_runtime_without_native_extension_remains_checked(tmp_path, monkeypatch):
+    monkeypatch.setattr(cpu_program, "_native_cpu_runtime", lambda version: None)
+    compiled = ir.compile(
+        _vector_add(17),
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    a, b, c = (torch.randn(17) for _ in range(3))
+    assert compiled._native_dispatch is None
+    compiled(a, b, c)
+    assert torch.equal(c, a + b)
+    with pytest.raises(ValueError, match="shape"):
+        compiled(a[:16], b, c)
+
+
+def test_cpu_native_extension_requires_matching_torch_version(monkeypatch):
+    monkeypatch.setattr(
+        cpu_program,
+        "importlib",
+        SimpleNamespace(import_module=lambda name: SimpleNamespace(torch_version="different-build")),
+    )
+    with pytest.warns(RuntimeWarning, match="needs rebuilding"):
+        assert cpu_program._native_cpu_runtime.__wrapped__(str(torch.__version__)) is None
 
 
 if __name__ == "__main__":
