@@ -85,6 +85,8 @@ class CPUCompiledProgram:
     allocates CPU tensors and returns the IR's return aliases in declared order.
     All tensors are contiguous CPU float32 vectors or single-row matrices. Writes
     must not overlap other parameters because fused loops reorder tile accesses.
+    FP32 scalar parameters take a Python ``float`` or ``int``, which is rounded
+    to float32 when passed to the kernel, as the tile op converts its scalar.
     """
 
     def __init__(
@@ -106,31 +108,49 @@ class CPUCompiledProgram:
         self._names = tuple(p["name"] for p in config["params"])
         self._shapes = tuple(tuple(p["shape"]) for p in config["params"])
         self._is_out = tuple(p["direction"] == "Out" for p in config["params"])
+        # Configs written before scalar support have no "kind"; all were tensors.
+        self._is_scalar = tuple(p.get("kind", "tensor") == "scalar" for p in config["params"])
         self._input_count = sum(not is_out for is_out in self._is_out)
         self._return_indices = tuple(config["return_indices"])
         self._n = config["n"]
         self._buffer_bytes = tuple(math.prod(shape) * ctypes.sizeof(ctypes.c_float) for shape in self._shapes)
         # The validation plan is immutable; tensor metadata and addresses are
         # deliberately NOT cached, since resize_/set_ can change the same object.
+        # Scalars are passed by value and own no storage, so they never overlap.
+        tensors = [i for i, is_scalar in enumerate(self._is_scalar) if not is_scalar]
+        params = config["params"]
         self._overlap_pairs = tuple(
             (i, j)
-            for i, p in enumerate(config["params"])
-            for j in range(i + 1, len(config["params"]))
-            if p["direction"] != "In" or config["params"][j]["direction"] != "In"
+            for k, i in enumerate(tensors)
+            for j in tensors[k + 1 :]
+            if params[i]["direction"] != "In" or params[j]["direction"] != "In"
         )
         self._library = ctypes.CDLL(str(Path(output_dir) / "kernels" / "sve" / config["library"]))
         self._kernel = getattr(self._library, config["symbol"])
         # ctypes converts validated integer addresses directly to void pointers;
         # no per-argument cast()/POINTER object is needed on the hot path.
-        self._kernel.argtypes = [ctypes.c_void_p] * len(self._names) + [ctypes.c_int64]
+        # c_float rounds a Python float to nearest float32 at the call.
+        self._kernel.argtypes = [
+            *(ctypes.c_float if is_scalar else ctypes.c_void_p for is_scalar in self._is_scalar),
+            ctypes.c_int64,
+        ]
         self._kernel.restype = None
         self._native_dispatch: Any = None
         native = _native_cpu_runtime(str(torch.__version__))
-        matrix_shapes = any(len(shape) != 1 for shape in self._shapes)
+        matrix_shapes = any(
+            len(shape) != 1 for shape, is_scalar in zip(self._shapes, self._is_scalar) if not is_scalar
+        )
         # Older optional modules still serve the unchanged vector ABI. Matrix
         # calls use checked Python dispatch until a shape-aware module is built.
         native_supports_shapes = not matrix_shapes or getattr(native, "supports_row_matrices", False)
-        if native is not None and native_supports_shapes and 1 <= len(self._names) <= 8:
+        # The native dispatcher passes every parameter as a tensor pointer, so
+        # kernels with scalar parameters use the checked Python path.
+        if (
+            native is not None
+            and native_supports_shapes
+            and not any(self._is_scalar)
+            and 1 <= len(self._names) <= 8
+        ):
             _check_execution_target(self._target)
             address = ctypes.cast(self._kernel, ctypes.c_void_p).value
             native_args = (
@@ -154,6 +174,32 @@ class CPUCompiledProgram:
     def __fspath__(self) -> str:
         return self.output_dir
 
+    def _kernel_argument(self, name: str, shape: tuple[int, ...], is_scalar: bool, value: Any) -> Any:
+        """Validate one call argument and return what the C kernel receives.
+
+        A scalar is returned as a Python float, which the c_float argtype rounds
+        to float32 at the call. A tensor is returned as its data address once
+        its type, device, dtype, shape, layout and autograd state are checked.
+        """
+        if is_scalar:
+            # bool is an int subclass, but a flag is never a meaningful fp32 scale.
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TypeError(
+                    f"Parameter '{name}' requires a Python float or int, got {type(value).__name__}"
+                )
+            return float(value)
+        if not isinstance(value, self._tensor_type):
+            raise TypeError(f"Parameter '{name}' requires a torch.Tensor, got {type(value).__name__}")
+        if not value.is_cpu or value.dtype != self._fp32:
+            raise ValueError(f"Parameter '{name}' requires CPU float32, got {value.device} {value.dtype}")
+        if value.shape != shape or not value.is_contiguous():
+            raise ValueError(
+                f"Parameter '{name}' requires contiguous shape {list(shape)}; got {list(value.shape)}"
+            )
+        if value.requires_grad:
+            raise ValueError(f"Parameter '{name}' requires requires_grad=False")
+        return value.data_ptr()
+
     def __call__(self, *args: Any, config: Any = None) -> Any:
         if (
             self._native_dispatch is not None
@@ -172,7 +218,7 @@ class CPUCompiledProgram:
         if return_style:
             if len(args) != self._input_count:
                 raise TypeError(
-                    f"Expected {len(self._names)} tensors or {self._input_count} inputs, got {len(args)}"
+                    f"Expected {len(self._names)} arguments or {self._input_count} inputs, got {len(args)}"
                 )
             supplied = iter(args)
             tensors = tuple(
@@ -181,21 +227,11 @@ class CPUCompiledProgram:
             )
         else:
             tensors = args
-        addresses: list[int] = []
-        for name, shape, tensor in zip(self._names, self._shapes, tensors):
-            if not isinstance(tensor, self._tensor_type):
-                raise TypeError(f"Parameter '{name}' requires a torch.Tensor, got {type(tensor).__name__}")
-            if not tensor.is_cpu or tensor.dtype != self._fp32:
-                raise ValueError(
-                    f"Parameter '{name}' requires CPU float32, got {tensor.device} {tensor.dtype}"
-                )
-            if tensor.shape != shape or not tensor.is_contiguous():
-                raise ValueError(
-                    f"Parameter '{name}' requires contiguous shape {list(shape)}; got {list(tensor.shape)}"
-                )
-            if tensor.requires_grad:
-                raise ValueError(f"Parameter '{name}' requires requires_grad=False")
-            addresses.append(tensor.data_ptr())
+        # Arguments are validated in parameter order, so the first bad one is reported.
+        addresses = [
+            self._kernel_argument(name, shape, is_scalar, value)
+            for name, shape, is_scalar, value in zip(self._names, self._shapes, self._is_scalar, tensors)
+        ]
         for i, j in self._overlap_pairs:
             if (
                 addresses[i] < addresses[j] + self._buffer_bytes[j]
@@ -245,9 +281,11 @@ def compile_program(
     # dlopen caches by pathname. A fresh library path prevents recompilation
     # into an explicit output_dir from silently executing an older loaded .so.
     kernel_config["library"] = f"{kernel_config['kernel']}.{uuid.uuid4().hex}.so"
+    # The kernel's own flags: the target's plus any its semantics require,
+    # such as -ffp-contract=off when a product feeds an add.
     command = [
         target.compiler,
-        *target.compile_flags(),
+        *kernel_config["flags"],
         "-shared",
         "-fPIC",
         str(directory / kernel_config["source"]),

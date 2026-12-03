@@ -72,7 +72,10 @@ explicit SVE target. Source-only cross compilation uses `compile_to_files` as
 before; creating an executable callable requires matching host capabilities.
 
 The callable accepts contiguous CPU `torch.float32` vectors and the single-row
-matrices described in the RowSum section below.
+matrices described in the RowSum section below. A `pl.Scalar[pl.FP32]`
+parameter takes a Python `float` or `int` (not `bool`) at every call, rounded to
+float32 as the tile op converts its scalar; one compiled kernel serves every
+value. Kernels with scalar parameters always use the checked Python dispatch.
 Passing every argument writes outputs in place and returns `None`. Omitting all
 `Out` parameters allocates them and returns the IR return values in declared
 order. Writable tensors must not overlap any other argument. Autograd tensors,
@@ -135,7 +138,8 @@ python -m pip install --no-build-isolation -e . \
 The optional module requires a C++20-capable compiler for current Torch headers.
 The compiler core continues to use C++17. Rebuild the module after changing the
 Torch wheel; a missing or mismatched module uses the checked Python path.
-Full calls with 1–8 tensors use native dispatch. Custom tensor subclasses,
+Full calls of tensor-only signatures with 1–8 parameters use native dispatch.
+Custom tensor subclasses,
 allocating calls, and larger signatures retain the Python path. Tensor metadata,
 current storage pointers, and writable overlaps are rechecked on every dispatch.
 Explicit SVE targets also recheck HWCAP and thread-local VL; no input addresses
@@ -153,9 +157,11 @@ supported op is pure.
 
 | IR | C |
 | -- | - |
-| Parameter `pl.Tensor[[N], pl.FP32]` | `float* <name>` (the SSA suffix is removed) |
+| Parameter `pl.Tensor[[N], pl.FP32]` | `float* <name>` (the SSA suffix is removed; a name that clashes with a C keyword, a predefined macro such as `linux`, or a `<stdint.h>` name gets a numeric suffix) |
+| Parameter `pl.Scalar[pl.FP32]` (input) | `float <name>`, passed by value |
 | `tile.load(a, [off], [N], [N])` | `a[i + off]` |
 | `tile.add` / `tile.sub` / `tile.mul` / `tile.div` | `+` / `-` / `*` / `/` |
+| `tile.adds` / `tile.subs` / `tile.muls` / `tile.divs` | `<t> + s` etc.; `s` is a scalar parameter or an FP32 constant |
 | `tile.relu(x)` | Inline helper returning `x < 0.0f ? 0.0f : x` |
 | `tile.store(t, [off], c)` | `c[i + off] = <t>;` |
 | `return c` | nothing — outputs are written in place |
@@ -177,6 +183,48 @@ The loop bound `n` is a runtime argument, so the kernel never assumes the tile
 length is a multiple of the SVE vector length. The SVE predicated loop covers
 the tail. Callers pass `n` less than or equal to the tile length that the build
 config records.
+
+`pl.mul(x, alpha)` and `pl.add(x, 2.0)` with a scalar operand lower to the
+tile-by-scalar ops. A constant is rounded once to FP32 and printed as an exact
+hexadecimal literal: `pl.mul(x, 0.1)` becomes `a[i] * 0x1.99999a0000000p-4f`.
+Computed scalar expressions such as `alpha * 2.0`, non-FP32 scalars, and
+non-finite constants are rejected.
+
+### Floating-point contraction
+
+Each tile op rounds its result to FP32. When a product feeds an add or a
+subtraction, a C compiler may fuse the pair into one FMA that skips the
+product's rounding: Clang by default within one expression, GCC by default even
+across statements. Ordinary simplifications can also remove the ops in between
+(`x / 1.0` and `x - 0.0` fold to `x`; division by a power of two becomes a
+multiplication; ReLU becomes a select), so adjacency is not enough. A kernel
+appends `-ffp-contract=off` to its build flags, and says so in a header
+comment, when an `add`/`sub` (also by a scalar) or a RowSum accumulation has an
+operand that contains a `mul`/`div` (also by a scalar) at any depth. Every other
+kernel keeps exactly the target's flags. AXPY is the typical case:
+
+```python
+@pl.jit.incore
+def axpy(
+    x: pl.Tensor[[1024], pl.FP32], alpha: pl.Scalar[pl.FP32], y: pl.Tensor[[1024], pl.FP32],
+    out: pl.Out[pl.Tensor[[1024], pl.FP32]],
+) -> pl.Tensor[[1024], pl.FP32]:
+    u = pl.load(x, [0], [1024])
+    v = pl.load(y, [0], [1024])
+    out = pl.store(pl.add(pl.mul(u, alpha), v), [0], out)
+    return out
+```
+
+```c
+// Build with -ffp-contract=off: every tile op rounds to fp32, so no FMA fusion.
+void axpy_kernel(float* x, float alpha, float* y, float* out, int64_t n) {
+    ...
+        out[i] = (x[i] * alpha) + y[i];
+```
+
+The squared difference `d = pl.sub(x, y); pl.mul(d, d)` lowers to
+`(a[i] - b[i]) * (a[i] - b[i])`; no add consumes its product, so its flags
+are unchanged. Both kernels are bit-exact against Torch FP32 element-wise ops.
 
 ### ReLU and Add + ReLU fusion
 
@@ -290,9 +338,9 @@ lower the length per thread for 128/256-bit experiments.
 | Key | Content |
 | --- | ------- |
 | `kernel` / `symbol` / `source` | IR function name, C symbol (`<func>_kernel`), source file |
-| `params` | Name, direction, dtype, and shape of each tensor parameter, in call order |
+| `params` | Name, direction, dtype, shape, and `kind` (`"tensor"`, or `"scalar"` with shape `[]`) of each parameter, in call order |
 | `n` | Tile length; the value to pass as the trailing `int64_t n` argument |
-| `compiler` / `flags` | Compiler driver and flags from `SVETargetConfig` |
+| `compiler` / `flags` | Compiler driver and flags: those of `SVETargetConfig`, plus `-ffp-contract=off` when an add/sub or RowSum accumulation consumes a product or quotient |
 | `streaming` | Whether the kernel is `__arm_streaming` |
 | `loop_block_size` / `restrict_writes` | Optional blocking and writable-pointer aliasing settings |
 | `prefetch_distance` | Optional bounded input-prefetch lookahead in FP32 elements |
@@ -301,13 +349,20 @@ lower the length per thread for 128/256-bit experiments.
 
 ## Single-row RowSum
 
-`tile.row_sum` additionally supports one full FP32 row: an input tensor `[1, N]`
-is loaded at `[0, 0]`, reduced using a `tile.create` scratch tile, and stored to
-a distinct output `[1, 1]` at `[0, 0]`. The scratch argument remains part of the
-existing IR API; CPU code uses private accumulators rather than allocating that
-NPU scratch tile. This initial path accepts one input, one output, and exactly
-one reduction. Multi-row reductions, subwindows, and surrounding arithmetic are
-not supported yet. Element-wise code remains one-dimensional.
+`tile.row_sum` additionally supports one full FP32 row: read-only input tensors
+`[1, N]` are loaded whole at `[0, 0]`, optionally combined by the element-wise
+ops above (binary, tile-by-scalar, ReLU), reduced using a `tile.create` scratch
+tile, and stored to a distinct output `[1, 1]` at `[0, 0]`. The scratch argument
+remains part of the existing IR API; CPU code uses private accumulators rather
+than allocating that NPU scratch tile. The element-wise prologue fuses into the
+reduction loop, so a dot product `pl.row_sum(pl.mul(x, y), scratch)` emits
+`partial[lane] += a[i + lane] * b[i + lane];` without materializing the
+products. Each product is still rounded to FP32, as `tile.mul` specifies, before
+it is widened into the accumulator. Every input tensor, loaded or not, must have the
+reduced shape `[1, N]`, because the C argument `n` bounds all input prefixes.
+Exactly one reduction is accepted, followed
+only by its store. Multi-row reductions, subwindows, and operators after the
+reduction are not supported yet. Element-wise code remains one-dimensional.
 
 `row_sum_accumulators=64` (the default) distributes input across independent
 accumulators and combines them with an explicit balanced tree. Tiles shorter
@@ -366,8 +421,10 @@ Unsupported IR raises `ValueError` that names the function and the construct:
 
 - dtype other than FP32, dynamic shapes, or shapes outside the supported vector/RowSum paths
 - partially valid tiles (`valid_shape != shape`) and windows outside the tensor
-- operators outside load/store, ReLU, the four binary ops, and the narrow RowSum pattern above
-- control flow (`for`/`if`), scalar parameters, and non-InCore functions
+- operators outside load/store, ReLU, the four binary and four tile-by-scalar
+  ops, and the RowSum pattern above
+- control flow (`for`/`if`), non-FP32 or non-input scalar parameters, computed
+  scalar expressions, and non-InCore functions
 - a load from a tensor that an earlier store in the same function wrote
 - two stores to one output at different, overlapping windows, because the fused
   loop would reorder them
@@ -378,4 +435,7 @@ Unsupported IR raises `ValueError` that names the function and the construct:
 config, the target validation, and the rejection messages. It also compiles the
 kernel with the host C compiler and compares the results bit for bit against
 `numpy` float32 for lengths around one 512-bit vector (1, 15, 16, 17, 1000).
-SVE instruction selection and performance must be verified on the target CPU.
+Squared difference, AXPY with a runtime scalar, constant scalars, and dot
+products run on the host as well; an AXPY element whose result differs under
+FMA contraction checks that `-ffp-contract=off` is applied. SVE instruction
+selection and performance must be verified on the target CPU.

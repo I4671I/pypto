@@ -64,7 +64,9 @@ CPU 后端接受 InCore 函数，以及不含层级作用域和依赖内核的�
 正确性。`cpu_target=SVETargetConfig(...)` 用于选择显式 SVE 目标。只生成交叉编译源文件时仍使用
 `compile_to_files`；生成可执行调用对象时要求本机支持相应目标。
 
-调用对象接受连续的 CPU `torch.float32` 向量，以及下方 RowSum 章节中的单行矩阵。传入全部参数时原地写入输出并返回 `None`；
+调用对象接受连续的 CPU `torch.float32` 向量，以及下方 RowSum 章节中的单行矩阵。`pl.Scalar[pl.FP32]`
+参数每次调用时接受 Python `float` 或 `int`（不接受 `bool`），并像 Tile 算子转换标量那样舍入为
+float32；同一个已编译内核可服务任意取值。含标量参数的内核始终走带检查的 Python 调用路径。传入全部参数时原地写入输出并返回 `None`；
 省略全部 `Out` 参数时自动分配这些参数，并按 IR 返回值的顺序返回张量。可写张量不能与其他参数
 重叠。Autograd 张量及形状、设备、类型不符的参数会在进入原生代码前报错。
 
@@ -116,7 +118,7 @@ python -m pip install --no-build-isolation -e . \
 
 当前 Torch 头文件要求可选模块使用支持 C++20 的编译器；编译器主体仍使用 C++17。
 更换 Torch 安装包后需要重建该模块；模块缺失或版本不匹配时使用带检查的 Python 路径。
-完整传入 1–8 个张量时使用原生调用。自定义张量子类、自动分配输出及更多参数的调用保留 Python 路径。
+仅含张量参数、共 1–8 个参数的完整调用使用原生调用。自定义张量子类、自动分配输出及更多参数的调用保留 Python 路径。
 每次调用都会重新检查张量属性、当前存储地址及可写内存重叠；显式 SVE 目标还会实时检查 HWCAP 和
 线程 VL，不缓存输入地址或能力查询结果。调用层持有生成动态库的引用，并在内核执行期间释放 GIL；
 执行期间不得并发调整张量形状或重新绑定存储。
@@ -129,9 +131,11 @@ python -m pip install --no-build-isolation -e . \
 
 | IR | C |
 | -- | - |
-| 参数 `pl.Tensor[[N], pl.FP32]` | `float* <name>`（去掉 SSA 后缀） |
+| 参数 `pl.Tensor[[N], pl.FP32]` | `float* <name>`（去掉 SSA 后缀；与 C 关键字、`linux` 等预定义宏或 `<stdint.h>` 名称冲突时追加数字后缀） |
+| 参数 `pl.Scalar[pl.FP32]`（输入） | `float <name>`，按值传递 |
 | `tile.load(a, [off], [N], [N])` | `a[i + off]` |
 | `tile.add` / `tile.sub` / `tile.mul` / `tile.div` | `+` / `-` / `*` / `/` |
+| `tile.adds` / `tile.subs` / `tile.muls` / `tile.divs` | `<t> + s` 等；`s` 为标量参数或 FP32 常量 |
 | `tile.relu(x)` | 内联辅助函数，返回 `x < 0.0f ? 0.0f : x` |
 | `tile.store(t, [off], c)` | `c[i + off] = <t>;` |
 | `return c` | 不生成代码，输出原地写回 |
@@ -151,6 +155,42 @@ void vector_add_kernel(float* a, float* b, float* c, int64_t n) {
 
 循环边界 `n` 是运行时参数，因此内核从不假设 Tile 长度是 SVE 向量长度的整数倍，尾部由 SVE 的谓词循环
 处理。调用方传入的 `n` 不超过编译配置中记录的 Tile 长度。
+
+带标量操作数的 `pl.mul(x, alpha)`、`pl.add(x, 2.0)` 会降级为 Tile-标量算子（tile-by-scalar op）。
+常量先舍入一次为 FP32，再以精确的十六进制字面量输出：`pl.mul(x, 0.1)` 生成
+`a[i] * 0x1.99999a0000000p-4f`。`alpha * 2.0` 这类计算得到的标量表达式、非 FP32 标量以及非有限常量
+会被拒绝。
+
+### 浮点收缩（contraction）
+
+每个 Tile 算子都会把结果舍入为 FP32。乘积直接参与加减时，C 编译器可能把两者融合为一条 FMA，
+从而跳过乘积的舍入：Clang 默认在同一表达式内融合，GCC 默认甚至跨语句融合。常规化简还可能消去两者
+之间的算子（`x / 1.0`、`x - 0.0` 化简为 `x`；除以 2 的幂变为乘法；ReLU 变为选择指令），因此仅看相邻
+算子并不够：只要某个 `add`/`sub`（含标量版本）或 RowSum 累加的操作数在任意深度含有 `mul`/`div`
+（含标量版本），内核就会在编译参数末尾追加 `-ffp-contract=off`，并在文件头注释中说明；其他内核的
+编译参数与目标配置完全一致。AXPY 是典型例子：
+
+```python
+@pl.jit.incore
+def axpy(
+    x: pl.Tensor[[1024], pl.FP32], alpha: pl.Scalar[pl.FP32], y: pl.Tensor[[1024], pl.FP32],
+    out: pl.Out[pl.Tensor[[1024], pl.FP32]],
+) -> pl.Tensor[[1024], pl.FP32]:
+    u = pl.load(x, [0], [1024])
+    v = pl.load(y, [0], [1024])
+    out = pl.store(pl.add(pl.mul(u, alpha), v), [0], out)
+    return out
+```
+
+```c
+// Build with -ffp-contract=off: every tile op rounds to fp32, so no FMA fusion.
+void axpy_kernel(float* x, float alpha, float* y, float* out, int64_t n) {
+    ...
+        out[i] = (x[i] * alpha) + y[i];
+```
+
+平方差 `d = pl.sub(x, y); pl.mul(d, d)` 降级为 `(a[i] - b[i]) * (a[i] - b[i])`；其中没有加减运算
+使用乘积，因此编译参数不变。两种内核的结果都与 Torch FP32 逐元素运算逐位一致。
 
 ### ReLU 与 Add + ReLU 融合
 
@@ -246,9 +286,9 @@ CPU 和工作集大小；应分别测量生成内核与完整调用的性能。
 | 键 | 内容 |
 | -- | ---- |
 | `kernel` / `symbol` / `source` | IR 函数名、C 符号（`<func>_kernel`）、源文件 |
-| `params` | 按调用顺序列出每个张量参数的名称、方向、dtype 和形状 |
+| `params` | 按调用顺序列出每个参数的名称、方向、dtype、形状和 `kind`（`"tensor"`，或形状为 `[]` 的 `"scalar"`） |
 | `n` | Tile 长度，即末尾 `int64_t n` 参数应传入的值 |
-| `compiler` / `flags` | 来自 `SVETargetConfig` 的编译器和参数 |
+| `compiler` / `flags` | 编译器和参数：即 `SVETargetConfig` 的参数，加减运算或 RowSum 累加使用乘积或商时另加 `-ffp-contract=off` |
 | `streaming` | 内核是否为 `__arm_streaming` |
 | `loop_block_size` / `restrict_writes` | 可选循环分块长度与可写指针的别名约定 |
 | `prefetch_distance` | 可选的输入预取距离，单位为 FP32 元素，受窗口边界保护 |
@@ -257,10 +297,14 @@ CPU 和工作集大小；应分别测量生成内核与完整调用的性能。
 
 ## 单行 RowSum
 
-`tile.row_sum` 支持将完整的一行 FP32 输入 `[1, N]` 在 `[0, 0]` 处加载，
-配合 `tile.create` 创建的临时 Tile 求和，再写入独立输出 `[1, 1]` 的 `[0, 0]` 处。
-临时 Tile 保留既有 IR 接口，CPU 内核使用私有累加器，不实际分配 NPU 的临时 Tile。
-首版仅支持一个输入、一个输出、一次归约，不支持多行、子窗口或周围的算术运算。
+`tile.row_sum` 支持完整的一行 FP32 数据：只读输入张量 `[1, N]` 在 `[0, 0]` 处整行加载，
+可先用上述逐元素算子（二元、Tile-标量、ReLU）组合，再配合 `tile.create` 创建的临时 Tile 求和，
+最后写入独立输出 `[1, 1]` 的 `[0, 0]` 处。临时 Tile 保留既有 IR 接口，CPU 内核使用私有累加器，
+不实际分配 NPU 的临时 Tile。逐元素前序计算融合进归约循环，因此点积
+`pl.row_sum(pl.mul(x, y), scratch)` 生成 `partial[lane] += a[i + lane] * b[i + lane];`，
+不会物化乘积数组。按 `tile.mul` 的语义，每个乘积仍先舍入为 FP32，再扩展进累加器。C 参数 `n`
+同时限定所有输入的前缀，因此每个输入张量（无论是否被加载）都必须是归约形状 `[1, N]`。
+只接受一次归约，其后只能是对应的 store。暂不支持多行归约、子窗口以及归约之后的算子。
 逐元素算子仍限定为一维。
 
 默认 `row_sum_accumulators=64` 将输入分散到独立累加链，最后通过显式平衡树合并。
@@ -308,8 +352,8 @@ assert c.item() == 153
 
 - FP32 以外的 dtype、动态形状，以及上述向量/RowSum 路径以外的形状
 - 部分有效的 Tile（`valid_shape != shape`）以及超出张量范围的窗口
-- load/store、ReLU、上述四个二元算子以及限定 RowSum 模式以外的算子
-- 控制流（`for`/`if`）、标量参数、非 InCore 函数
+- load/store、ReLU、上述四个二元算子和四个 Tile-标量算子以及上述 RowSum 模式以外的算子
+- 控制流（`for`/`if`）、非 FP32 或非输入的标量参数、计算得到的标量表达式、非 InCore 函数
 - 同一函数中，从此前已被 store 写过的张量再次 load
 - 向同一输出写入偏移不同且相互重叠的两个窗口，因为融合后的循环会打乱它们的先后顺序
 
@@ -317,4 +361,5 @@ assert c.item() == 153
 
 `tests/ut/codegen/test_sve_codegen.py` 检查生成的代码文本、编译配置、目标配置校验和报错信息。它还会用
 主机 C 编译器编译内核，并在 512 位向量附近的长度（1、15、16、17、1000）上与 `numpy` float32 结果逐位
-比对。SVE 指令选择和性能需要在目标 CPU 上验证。
+比对。平方差、带运行时标量的 AXPY、常量标量和点积同样在主机上执行；其中一个 AXPY 元素在 FMA 收缩下
+结果会不同，用于确认 `-ffp-contract=off` 确实生效。SVE 指令选择和性能需要在目标 CPU 上验证。

@@ -16,8 +16,10 @@ whose element-wise loop the C compiler auto-vectorizes for SVE. See
 """
 
 import json
+import math
 import os
 import re
+import struct
 from dataclasses import dataclass
 
 from pypto.pypto_core import DataType
@@ -46,6 +48,52 @@ _BINARY_C_OPERATORS: dict[str, str] = {
     _ir_core.get_op("tile.mul").name: "*",
     _ir_core.get_op("tile.div").name: "/",
 }
+# Tile-by-scalar ops: tile.<op>s(tile, scalar) computes tile <op> scalar per
+# element, with the scalar converted to the tile's fp32 element type.
+_SCALAR_C_OPERATORS: dict[str, str] = {
+    _ir_core.get_op("tile.adds").name: "+",
+    _ir_core.get_op("tile.subs").name: "-",
+    _ir_core.get_op("tile.muls").name: "*",
+    _ir_core.get_op("tile.divs").name: "/",
+}
+# Every tile op rounds its result to fp32. A C compiler may otherwise contract
+# a product feeding an add/sub into one FMA (Clang within an expression by
+# default, GCC across statements), which skips the product's rounding.
+# Ordinary simplifications can remove the ops between a product and an add
+# (x / 1.0 and x - 0.0 fold to x; division by a power of two becomes a
+# multiplication; ReLU becomes a select), so adjacency is not enough: a kernel
+# is built with this flag when an add/sub (also by a scalar) or a RowSum
+# accumulation has an operand containing a mul/div (also by a scalar) at any
+# depth. Other kernels keep exactly the target's flags.
+_NO_CONTRACT_FLAG = "-ffp-contract=off"
+# Names a parameter must not take: C11 keywords, the GNU keywords asm and
+# typeof (GCC and Clang default to a GNU dialect), C23 keywords, NULL, and the
+# lowercase macros both compilers predefine for Linux targets in GNU modes (a
+# parameter named 'linux' would expand to '1').
+_C_RESERVED = frozenset(
+    "auto break case char const continue default do double else enum extern float for goto if "
+    "inline int long register restrict return short signed sizeof static struct switch typedef "
+    "union unsigned void volatile while _Alignas _Alignof _Atomic _Bool _Complex _Generic "
+    "_Imaginary _Noreturn _Static_assert _Thread_local asm typeof typeof_unqual alignas alignof "
+    "bool constexpr false nullptr static_assert thread_local true NULL linux unix".split()
+)
+# Name families a parameter must not take:
+# - the <stdint.h> typedefs (int64_t, uint_fast8_t, intptr_t, ...);
+# - its limit and constant macros (INT64_MAX, INT_LEAST8_MIN, UINTPTR_MAX,
+#   UINT8_C, SIZE_MAX, PTRDIFF_MIN, WCHAR_MAX, ...), as listed by 'gcc -dM -E'
+#   of the header on the target, plus the C23 width macros of the same
+#   families (INT8_WIDTH, SIZE_WIDTH, ...). Matching the families exactly keeps
+#   ordinary names such as INPUT_C, BATCH_MAX or SIZE_MIN verbatim;
+# - names reserved to the implementation (a leading underscore followed by an
+#   upper-case letter or a second underscore).
+# Nothing here matches a letter-initial name ending in '_<digits>', which is
+# what _rename_parameter relies on.
+_C_RESERVED_RE = re.compile(
+    r"u?int(_least|_fast)?\d+_t|u?int(ptr|max)_t"
+    r"|U?INT(\d+|_LEAST\d+|_FAST\d+|PTR|MAX)_(MIN|MAX|C|WIDTH)"
+    r"|(PTRDIFF|SIG_ATOMIC|WCHAR|WINT)_(MIN|MAX|WIDTH)|SIZE_(MAX|WIDTH)"
+    r"|_[A-Z_].*"
+)
 
 # -msve-vector-bits accepts the power-of-two SVE lengths only.
 _SVE_VECTOR_BITS = (128, 256, 512, 1024, 2048)
@@ -55,6 +103,10 @@ _LOOP_INDEX = "i"
 _LOOP_BOUND = "n"
 _BLOCK_BASE = "block"
 _RELU_HELPER = "pypto_cpu_relu"
+# Element index placeholder for RowSum operands, which are emitted once per
+# loop with a different index expression. '<' cannot occur in identifiers or
+# numeric literals, so only row loads produce this text.
+_ROW_INDEX = "<row index>"
 _SSA_SUFFIX_RE = re.compile(r"__ssa_v\d+$")
 _NON_IDENTIFIER_RE = re.compile(r"\W")
 
@@ -161,14 +213,70 @@ class _TileElement:
         extent: Number of elements in the 1-D tile.
         compound: True when ``expr`` is a binary expression, which needs
             parentheses when nested inside another operator.
+        multiplies: True when ``expr`` contains a multiplication or division
+            at any depth; an add over it can be contracted into an FMA.
     """
 
     expr: str
     extent: int
     compound: bool = False
+    multiplies: bool = False
 
     def as_operand(self) -> str:
         return f"({self.expr})" if self.compound else self.expr
+
+
+def _rename_parameter(base: str, used: set[str]) -> str:
+    """Return ``base`` as a C parameter name distinct from ``used`` and reserved names.
+
+    A free, unreserved ``base`` that starts with a letter or underscore is
+    kept verbatim, so existing kernels keep their signatures. (IR name hints
+    are not guaranteed to be identifiers, so one may start with a digit.)
+    Otherwise the result is ``<stem>_<k>`` for the smallest
+    free k, where the stem is ``base`` without leading underscores, prefixed
+    with ``arg_`` when that leaves nothing or a leading digit. A stem that
+    starts with a letter followed by '_<digits>' is never a keyword and never
+    matches _C_RESERVED_RE, so the search ends once k passes len(used).
+    """
+    if (
+        not base[0].isdigit()
+        and base not in used
+        and base not in _C_RESERVED
+        and not _C_RESERVED_RE.fullmatch(base)
+    ):
+        return base
+    stem = base.lstrip("_")
+    if not stem or stem[0].isdigit():
+        stem = f"arg_{stem}" if stem else "arg"
+    suffix = 1
+    while f"{stem}_{suffix}" in used:
+        suffix += 1
+    return f"{stem}_{suffix}"
+
+
+def _fp32_literal(value: float, what: str) -> str:
+    """Return an exact C literal for ``value`` rounded to fp32.
+
+    IR float constants hold a double (0.1 arrives as 0.1000000000000000055...).
+    The tile op uses the constant at the tile's fp32 precision, so round once
+    here and print the fp32 value in hexadecimal, which C reads back exactly.
+
+    Raises:
+        ValueError: If the value is not finite, or overflows fp32
+    """
+    if not math.isfinite(value):
+        raise ValueError(f"{what} {value} is not finite; non-finite scalar constants are not supported yet")
+    try:
+        (rounded,) = struct.unpack("f", struct.pack("f", value))
+    except OverflowError as exc:
+        raise ValueError(f"{what} {value} overflows fp32") from exc
+    # Native-order packing may round an out-of-range double to infinity
+    # instead of raising, so check the fp32 value as well.
+    if not math.isfinite(rounded):
+        raise ValueError(f"{what} {value} overflows fp32")
+    literal = f"{rounded.hex()}f"
+    # Parenthesize negative literals so 'x - -1' never prints as 'x --1'.
+    return f"({literal})" if literal.startswith("-") else literal
 
 
 def _const_int_list(expr: _ir_core.Expr, what: str, func_name: str) -> list[int]:
@@ -201,14 +309,16 @@ def _static_extent(shape: list[_ir_core.Expr], what: str, func_name: str) -> int
 class _KernelEmitter:
     """Translate one InCore function of early Tile IR into a C kernel.
 
-    The body must be straight-line ``tile.load`` / element-wise arithmetic or ReLU /
-    ``tile.store`` followed by a return, which is exactly what
-    ``ConvertTensorToTileOps`` produces for element-wise tensor code. All tiles
-    share one 1-D extent, so the body fuses into a single loop over
-    ``i < n``: each tile becomes a C expression of ``i`` and each store becomes
-    one assignment. Inlining is valid because tiles are SSA values and every
-    supported op is pure; a load from a tensor that an earlier store wrote is
-    rejected, because the fused loop would read it before the store finished.
+    The body must be straight-line ``tile.load`` / element-wise arithmetic,
+    tile-by-scalar arithmetic or ReLU / ``tile.store`` followed by a return,
+    which is exactly what ``ConvertTensorToTileOps`` produces for element-wise
+    tensor code. All tiles share one 1-D extent, so the body fuses into a
+    single loop over ``i < n``: each tile becomes a C expression of ``i`` and
+    each store becomes one assignment. Inlining is valid because tiles are SSA
+    values and every supported op is pure; a load from a tensor that an earlier
+    store wrote is rejected, because the fused loop would read it before the
+    store finished. FP32 scalar parameters become C ``float`` arguments passed
+    by value, and scalar constants become exact fp32 literals.
     """
 
     def __init__(self, func: _ir_core.Function, target: SVETargetConfig):
@@ -217,6 +327,8 @@ class _KernelEmitter:
         # Keyed by Var.unique_id: name hints are cosmetic and may repeat.
         self._param_names: dict[int, str] = {}
         self._param_directions: dict[int, _ir_core.ParamDirection] = {}
+        # Scalar parameter id -> C name. Scalars have no shape, extent or alias.
+        self._scalar_names: dict[int, str] = {}
         self._tiles: dict[int, _TileElement] = {}
         # Tensor var id -> id of the parameter whose memory it names. Each
         # parameter maps to itself; the tensor a tile.store returns maps to the
@@ -230,6 +342,9 @@ class _KernelEmitter:
         self._extent: int | None = None
         self._returns: list[int] = []
         self._uses_relu = False
+        # Set when an add/sub or accumulation consumes an operand that
+        # multiplies; see _NO_CONTRACT_FLAG.
+        self._contractible = False
         self._prefetch_sources: set[tuple[str, int]] = set()
 
     def _error(self, message: str) -> ValueError:
@@ -241,7 +356,7 @@ class _KernelEmitter:
         return [_static_extent(list(param_type.shape), f"parameter '{name}'", self._func.name)]
 
     def _reserved_identifiers(self) -> set[str]:
-        return {_LOOP_INDEX, _LOOP_BOUND, _RELU_HELPER}
+        return {_LOOP_INDEX, _LOOP_BOUND, _RELU_HELPER, *_C_RESERVED}
 
     def _bind_params(self) -> list[str]:
         """Map tensor parameters to unique C identifiers and return the C parameter list."""
@@ -253,25 +368,31 @@ class _KernelEmitter:
         c_params: list[str] = []
         for param, direction in zip(self._func.params, self._func.param_directions):
             param_type = param.type
-            if not isinstance(param_type, _ir_core.TensorType):
+            if not isinstance(param_type, (_ir_core.TensorType, _ir_core.ScalarType)):
                 raise self._error(
-                    f"parameter '{param.name_hint}' has type {param_type}; only tensors are supported"
+                    f"parameter '{param.name_hint}' has type {param_type}; "
+                    "only tensors and scalars are supported"
                 )
             if param_type.dtype != DataType.FP32:
                 raise self._error(
                     f"parameter '{param.name_hint}' has dtype {param_type.dtype.to_string()}; "
                     "only fp32 is supported"
                 )
-            shape = self._parameter_shape(param_type, param.name_hint)
-            base = _NON_IDENTIFIER_RE.sub("_", _SSA_SUFFIX_RE.sub("", param.name_hint)) or "arg"
-            name = base
-            suffix = 1
-            while name in used:
-                name = f"{base}_{suffix}"
-                suffix += 1
+            name = _rename_parameter(
+                _NON_IDENTIFIER_RE.sub("_", _SSA_SUFFIX_RE.sub("", param.name_hint)) or "arg", used
+            )
             used.add(name)
             self._param_names[param.unique_id] = name
             self._param_directions[param.unique_id] = direction
+            if isinstance(param_type, _ir_core.ScalarType):
+                # A scalar is a value, so an Out/InOut scalar has no storage
+                # the kernel could write back to.
+                if direction != _ir_core.ParamDirection.In:
+                    raise self._error(f"scalar parameter '{param.name_hint}' must be an input")
+                self._scalar_names[param.unique_id] = name
+                c_params.append(f"float {name}")
+                continue
+            shape = self._parameter_shape(param_type, param.name_hint)
             self._param_shapes[param.unique_id] = shape
             self._param_extents[param.unique_id] = shape[-1]  # vectors or one-row matrices
             self._tensor_aliases[param.unique_id] = param.unique_id
@@ -302,6 +423,20 @@ class _KernelEmitter:
         if not isinstance(expr, _ir_core.Var) or expr.unique_id not in self._tiles:
             raise self._error(f"expected a tile produced earlier in the function, got {expr}")
         return self._tiles[expr.unique_id]
+
+    def _scalar_operand(self, expr: _ir_core.Expr, op_name: str) -> str:
+        """Return the C expression of an fp32 scalar parameter or constant."""
+        if isinstance(expr, _ir_core.Var) and expr.unique_id in self._scalar_names:
+            return self._scalar_names[expr.unique_id]
+        if isinstance(expr, _ir_core.ConstFloat) and expr.dtype == DataType.FP32:
+            try:
+                return _fp32_literal(expr.value, f"{op_name} constant")
+            except ValueError as exc:
+                raise self._error(str(exc)) from exc
+        raise self._error(
+            f"{op_name} scalar must be an fp32 scalar parameter or fp32 constant, got {expr}; "
+            "computed scalar expressions are not supported yet"
+        )
 
     @staticmethod
     def _element(base: str, offset: int) -> str:
@@ -355,12 +490,32 @@ class _KernelEmitter:
         self._tensor_aliases[var.unique_id] = param_id
         self._assignments.append(f"{self._element(name, offset)} = {value.expr};")
 
+    def _combine(self, var: _ir_core.Var, c_operator: str, operands: list[_TileElement], rhs: str) -> None:
+        """Record ``operands[0] c_operator rhs`` as the C expression of tile ``var``.
+
+        ``operands`` are the tile operands (one for a scalar op, whose ``rhs``
+        is the scalar; two for a binary op, where ``rhs`` is the second).
+        """
+        multiplies = any(operand.multiplies for operand in operands)
+        if c_operator in "+-" and multiplies:
+            self._contractible = True
+        self._tiles[var.unique_id] = _TileElement(
+            f"{operands[0].as_operand()} {c_operator} {rhs}",
+            operands[0].extent,
+            compound=True,
+            multiplies=multiplies or c_operator in "*/",
+        )
+
     def _emit_binary(self, var: _ir_core.Var, call: _ir_core.Call, c_operator: str) -> None:
         lhs, rhs = (self._tile_operand(arg) for arg in call.args)
         if lhs.extent != rhs.extent:
             raise self._error(f"{call.op.name} operands have lengths {lhs.extent} and {rhs.extent}")
-        expr = f"{lhs.as_operand()} {c_operator} {rhs.as_operand()}"
-        self._tiles[var.unique_id] = _TileElement(expr, lhs.extent, compound=True)
+        self._combine(var, c_operator, [lhs, rhs], rhs.as_operand())
+
+    def _emit_scalar_binary(self, var: _ir_core.Var, call: _ir_core.Call, c_operator: str) -> None:
+        tile, scalar = call.args
+        value = self._tile_operand(tile)
+        self._combine(var, c_operator, [value], self._scalar_operand(scalar, call.op.name))
 
     def _emit_relu(self, var: _ir_core.Var, call: _ir_core.Call) -> None:
         (operand,) = call.args
@@ -369,7 +524,22 @@ class _KernelEmitter:
         # Passing by value avoids duplicating a compound operand's evaluation.
         # The comparison in the helper preserves NaNs and the sign of zero;
         # max-number intrinsics/fmaxf would incorrectly turn a NaN into zero.
-        self._tiles[var.unique_id] = _TileElement(f"{_RELU_HELPER}({value.expr})", value.extent)
+        self._tiles[var.unique_id] = _TileElement(
+            f"{_RELU_HELPER}({value.expr})", value.extent, multiplies=value.multiplies
+        )
+
+    def _emit_elementwise(self, var: _ir_core.Var, call: _ir_core.Call) -> bool:
+        """Lower a pure element-wise tile op; return False for any other op."""
+        op_name = call.op.name
+        if op_name in _BINARY_C_OPERATORS:
+            self._emit_binary(var, call, _BINARY_C_OPERATORS[op_name])
+        elif op_name in _SCALAR_C_OPERATORS:
+            self._emit_scalar_binary(var, call, _SCALAR_C_OPERATORS[op_name])
+        elif op_name == _RELU_OP:
+            self._emit_relu(var, call)
+        else:
+            return False
+        return True
 
     def _emit_assign(self, stmt: _ir_core.AssignStmt) -> None:
         call = stmt.value
@@ -380,11 +550,7 @@ class _KernelEmitter:
             self._emit_load(stmt.var, call)
         elif op_name == _STORE_OP:
             self._emit_store(stmt.var, call)
-        elif op_name in _BINARY_C_OPERATORS:
-            self._emit_binary(stmt.var, call, _BINARY_C_OPERATORS[op_name])
-        elif op_name == _RELU_OP:
-            self._emit_relu(stmt.var, call)
-        else:
+        elif not self._emit_elementwise(stmt.var, call):
             raise self._error(f"operator {op_name} is not supported yet")
 
     def _check_return(self, stmt: _ir_core.ReturnStmt) -> None:
@@ -426,16 +592,8 @@ class _KernelEmitter:
             f"// Generated by pypto.ir.sve_codegen from InCore function '{self._func.name}'.",
             f"// Processes elements [0, {_LOOP_BOUND}); "
             f"callers pass {_LOOP_BOUND} <= {self._extent}, the tile length.",
-            "#include <stdint.h>",
-            "",
+            *self._prelude(),
         ]
-        if self._uses_relu:
-            lines += [
-                f"static inline float {_RELU_HELPER}(float value) {{",
-                "    return value < 0.0f ? 0.0f : value;",
-                "}",
-                "",
-            ]
         lines.append(f"void {self.symbol}({', '.join([*c_params, f'int64_t {_LOOP_BOUND}'])}){attributes} {{")
         first_index = "0"
         block_size = self._target.loop_block_size
@@ -481,18 +639,45 @@ class _KernelEmitter:
         ]
         return "\n".join(lines) + "\n"
 
+    def _prelude(self) -> list[str]:
+        """Return the shared lines between the header comment and the kernel."""
+        lines: list[str] = []
+        if self._contractible:
+            lines.append(
+                f"// Build with {_NO_CONTRACT_FLAG}: every tile op rounds to fp32, so no FMA fusion."
+            )
+        lines += ["#include <stdint.h>", ""]
+        if self._uses_relu:
+            lines += [
+                f"static inline float {_RELU_HELPER}(float value) {{",
+                "    return value < 0.0f ? 0.0f : value;",
+                "}",
+                "",
+            ]
+        return lines
+
+    def compile_flags(self) -> list[str]:
+        """Return the target flags plus any this kernel needs. Call after :meth:`emit`."""
+        return [*self._target.compile_flags(), *([_NO_CONTRACT_FLAG] if self._contractible else [])]
+
     def build_config(self) -> dict[str, object]:
-        """Describe how to compile and call the kernel. Call after :meth:`emit`."""
+        """Describe how to compile and call the kernel. Call after :meth:`emit`.
+
+        Each parameter records ``kind``: ``"tensor"`` (passed as a pointer) or
+        ``"scalar"`` (an fp32 value with shape ``[]``).
+        """
         params: list[dict[str, object]] = []
         for param, direction in zip(self._func.params, self._func.param_directions):
-            tensor_type = param.type
-            assert isinstance(tensor_type, _ir_core.TensorType)  # checked in _bind_params
+            param_type = param.type
+            assert isinstance(param_type, (_ir_core.TensorType, _ir_core.ScalarType))  # see _bind_params
+            is_scalar = param.unique_id in self._scalar_names
             params.append(
                 {
                     "name": self._param_names[param.unique_id],
                     "direction": direction.name,
-                    "dtype": tensor_type.dtype.to_string(),
-                    "shape": self._param_shapes[param.unique_id],
+                    "dtype": param_type.dtype.to_string(),
+                    "shape": [] if is_scalar else self._param_shapes[param.unique_id],
+                    "kind": "scalar" if is_scalar else "tensor",
                 }
             )
         return {
@@ -502,7 +687,7 @@ class _KernelEmitter:
             "params": params,
             "n": self._extent,
             "compiler": self._target.compiler,
-            "flags": self._target.compile_flags(),
+            "flags": self.compile_flags(),
             "streaming": self._target.streaming,
             "loop_block_size": self._target.loop_block_size,
             "restrict_writes": self._target.restrict_writes,
@@ -515,11 +700,17 @@ class _KernelEmitter:
 
 
 class _RowSumEmitter(_KernelEmitter):
-    """Lower one full-row load/create/row_sum/store, keeping the existing IR API.
+    """Lower a single-row reduction: element-wise prologue, one row_sum, one store.
 
-    This path deliberately does not flatten arbitrary 2-D tensor programs.
-    The scratch tile is a typed, same-shape allocation in the IR; the CPU owns
-    its reduction temporaries and never reads the uninitialized scratch value.
+    The body loads full ``[1, N]`` rows of read-only inputs at offset
+    ``[0, 0]``, may combine them with the element-wise ops of
+    :class:`_KernelEmitter` (``tile.mul`` of two rows gives a dot product),
+    reduces one tile with ``tile.row_sum`` into a same-shape ``tile.create``
+    scratch, and stores the ``[1, 1]`` result. The prologue fuses into the
+    reduction loop, so no intermediate row is materialized. This path
+    deliberately does not flatten arbitrary 2-D tensor programs. The scratch
+    tile is a typed, same-shape allocation in the IR; the CPU owns its
+    reduction temporaries and never reads the uninitialized scratch value.
     """
 
     def _reserved_identifiers(self) -> set[str]:
@@ -536,45 +727,56 @@ class _RowSumEmitter(_KernelEmitter):
     def _parameter_shape(self, param_type: _ir_core.TensorType, name: str) -> list[int]:
         return self._row_shape(list(param_type.shape), f"parameter '{name}'")
 
-    def _check_row_load(self, call: _ir_core.Call, source_id: int, shape: list[int]) -> None:
+    def _emit_row_load(self, var: _ir_core.Var, call: _ir_core.Call) -> None:
         tensor, offsets, sizes, valid = call.args
-        if not isinstance(tensor, _ir_core.Var) or tensor.unique_id != source_id:
-            raise self._error("RowSum must load its read-only input tensor directly")
+        if (
+            not isinstance(tensor, _ir_core.Var)
+            or tensor.unique_id not in self._param_shapes
+            or self._param_directions[tensor.unique_id] != _ir_core.ParamDirection.In
+        ):
+            raise self._error("RowSum must load its read-only input tensors directly")
+        shape = self._param_shapes[tensor.unique_id]
         if (
             _const_int_list(offsets, "RowSum load offsets", self._func.name) != [0, 0]
             or _const_int_list(sizes, "RowSum load shape", self._func.name) != shape
             or _const_int_list(valid, "RowSum valid shape", self._func.name) != shape
         ):
             raise self._error("RowSum requires a full input row at offset [0, 0]")
+        self._use_extent(shape[1])
+        # Index placeholder: emit() substitutes the loop's index expression.
+        name = self._param_names[tensor.unique_id]
+        self._tiles[var.unique_id] = _TileElement(f"{name}[{_ROW_INDEX}]", shape[1])
 
-    def _check_row_scratch(self, var: _ir_core.Var, shape: list[int]) -> None:
+    def _check_row_scratch(self, var: _ir_core.Var) -> int:
+        """Validate an FP32 [1, N] scratch tile and return its width N."""
         tile_type = var.type
-        if (
-            not isinstance(tile_type, _ir_core.TileType)
-            or tile_type.dtype != DataType.FP32
-            or self._row_shape(list(tile_type.shape), "scratch") != shape
-        ):
+        if not isinstance(tile_type, _ir_core.TileType) or tile_type.dtype != DataType.FP32:
             raise self._error("RowSum scratch must be a same-shape FP32 tile.create")
+        return self._row_shape(list(tile_type.shape), "scratch")[1]
 
-    def _parse_reduction(self) -> tuple[str, str]:
-        inputs = [
-            p
-            for p, d in zip(self._func.params, self._func.param_directions)
-            if d == _ir_core.ParamDirection.In
-        ]
+    def _parse_reduction(self) -> tuple[_TileElement, str]:
+        """Validate the body and return the summed element and the output name.
+
+        Statement order follows the SSA body: loads and element-wise ops in any
+        order, one scratch create before the row_sum, then the store of the
+        reduced value and a final return. The reduced ``[1, 1]`` tile and the
+        scratch are never entered in ``self._tiles``, so the element-wise ops
+        cannot consume them.
+        """
         outputs = [
             p
             for p, d in zip(self._func.params, self._func.param_directions)
-            if d == _ir_core.ParamDirection.Out
+            if d != _ir_core.ParamDirection.In
         ]
-        if len(self._func.params) != 2 or len(inputs) != 1 or len(outputs) != 1:
-            raise self._error("RowSum requires exactly one In tensor and one Out tensor")
-        source, destination = inputs[0], outputs[0]
-        shape = self._param_shapes[source.unique_id]
+        if len(outputs) != 1 or self._param_directions[outputs[0].unique_id] != _ir_core.ParamDirection.Out:
+            raise self._error("RowSum requires read-only inputs and exactly one Out tensor")
+        destination = outputs[0]
         if self._param_shapes[destination.unique_id] != [1, 1]:
             raise self._error("RowSum output must have shape [1, 1]")
-        self._extent = shape[1]
-        load_id = scratch_id = reduced_id = None
+        scratch: _ir_core.Var | None = None
+        scratch_width = 0
+        operand: _TileElement | None = None
+        reduced_id: int | None = None
         stored = returned = False
         body = self._func.body
         statements = list(body) if isinstance(body, _ir_core.SeqStmts) else [body]
@@ -586,49 +788,78 @@ class _RowSumEmitter(_KernelEmitter):
                 returned = True
                 continue
             if not isinstance(stmt, _ir_core.AssignStmt) or not isinstance(stmt.value, _ir_core.Call):
-                raise self._error("RowSum supports only a full-row load, scratch create, sum, and store")
+                raise self._error(
+                    "RowSum supports only full-row loads, element-wise ops, a scratch create, "
+                    "one sum, and one store"
+                )
             call, var = stmt.value, stmt.var
             name = call.op.name
-            if name == _LOAD_OP and load_id is None:
-                self._check_row_load(call, source.unique_id, shape)
-                load_id = var.unique_id
-            elif name == _CREATE_OP and scratch_id is None:
-                self._check_row_scratch(var, shape)
-                scratch_id = var.unique_id
+            if reduced_id is not None and name != _STORE_OP:
+                raise self._error(f"RowSum does not support operator {name} after the row_sum")
+            if name == _LOAD_OP:
+                self._emit_row_load(var, call)
+            elif name == _CREATE_OP and scratch is None:
+                scratch_width = self._check_row_scratch(var)
+                scratch = var
             elif name == _ROW_SUM_OP and reduced_id is None:
-                value, scratch = call.args
-                if (
-                    not isinstance(value, _ir_core.Var)
-                    or value.unique_id != load_id
-                    or not isinstance(scratch, _ir_core.Var)
-                    or scratch.unique_id != scratch_id
-                ):
-                    raise self._error("RowSum requires its direct load and created scratch operands")
+                operand = self._check_row_sum(call, scratch, scratch_width)
                 reduced_id = var.unique_id
-            elif name == _STORE_OP and not stored:
-                value, offsets, tensor = call.args
-                if (
-                    not isinstance(value, _ir_core.Var)
-                    or value.unique_id != reduced_id
-                    or not isinstance(tensor, _ir_core.Var)
-                    or tensor.unique_id != destination.unique_id
-                    or _const_int_list(offsets, "RowSum store offsets", self._func.name) != [0, 0]
-                ):
-                    raise self._error("RowSum must store its reduced value to output offset [0, 0]")
+            elif name == _STORE_OP and not stored and reduced_id is not None:
+                self._check_reduced_store(call, reduced_id, destination)
                 self._tensor_aliases[var.unique_id] = destination.unique_id
                 stored = True
-            else:
+            elif name in (_LOAD_OP, _CREATE_OP, _ROW_SUM_OP, _STORE_OP) or not self._emit_elementwise(
+                var, call
+            ):
                 raise self._error(f"RowSum does not support surrounding operator {name} or repeated stages")
-        if (
-            load_id is None
-            or scratch_id is None
-            or reduced_id is None
-            or not stored
-            or not returned
-            or self._returns != [destination.unique_id]
-        ):
+        if operand is None or not stored or not returned or self._returns != [destination.unique_id]:
             raise self._error("RowSum requires one complete load/create/sum/store returning its output")
-        return self._param_names[source.unique_id], self._param_names[destination.unique_id]
+        self._check_reduction_inputs(destination, operand.extent)
+        return operand, self._param_names[destination.unique_id]
+
+    def _check_row_sum(
+        self, call: _ir_core.Call, scratch: _ir_core.Var | None, scratch_width: int
+    ) -> _TileElement:
+        """Validate a tile.row_sum against the created scratch and return its summed element."""
+        value, scratch_arg = call.args
+        if (
+            scratch is None
+            or not isinstance(scratch_arg, _ir_core.Var)
+            or scratch_arg.unique_id != scratch.unique_id
+        ):
+            raise self._error("RowSum requires its created scratch tile as the second operand")
+        operand = self._tile_operand(value)
+        if scratch_width != operand.extent:
+            raise self._error("RowSum scratch must be a same-shape FP32 tile.create")
+        # The accumulation is an add: with an fp32 accumulator,
+        # 'partial += a * b' may fuse into one FMA.
+        self._contractible = self._contractible or operand.multiplies
+        return operand
+
+    def _check_reduced_store(self, call: _ir_core.Call, reduced_id: int, destination: _ir_core.Var) -> None:
+        """Require the store to write the reduced value to the output at offset [0, 0]."""
+        value, offsets, tensor = call.args
+        if (
+            not isinstance(value, _ir_core.Var)
+            or value.unique_id != reduced_id
+            or not isinstance(tensor, _ir_core.Var)
+            or tensor.unique_id != destination.unique_id
+            or _const_int_list(offsets, "RowSum store offsets", self._func.name) != [0, 0]
+        ):
+            raise self._error("RowSum must store its reduced value to output offset [0, 0]")
+
+    def _check_reduction_inputs(self, destination: _ir_core.Var, extent: int) -> None:
+        """Require every input to have the reduced shape [1, extent].
+
+        n bounds every input prefix, so all inputs share the reduced width,
+        including inputs the body never loads.
+        """
+        for param_id, shape in self._param_shapes.items():
+            if param_id != destination.unique_id and shape != [1, extent]:
+                raise self._error(
+                    f"RowSum input '{self._param_names[param_id]}' has shape {shape}; "
+                    f"all inputs must have the reduced shape [1, {extent}]"
+                )
 
     def emit(self) -> str:
         if self._target.streaming:
@@ -636,8 +867,12 @@ class _RowSumEmitter(_KernelEmitter):
         if self._target.loop_block_size or self._target.prefetch_distance:
             raise self._error("RowSum does not yet support element-wise blocking/prefetch options")
         params = self._bind_params()
-        source, destination = self._parse_reduction()
-        assert self._extent is not None
+        operand, destination = self._parse_reduction()
+        assert self._extent is not None  # set by the loads the operand came from
+
+        def element(index: str) -> str:
+            return operand.expr.replace(_ROW_INDEX, index)
+
         count = self._target.row_sum_accumulators
         self._partial_count = count if self._extent >= count else 1
         count = self._partial_count
@@ -645,15 +880,16 @@ class _RowSumEmitter(_KernelEmitter):
         lines = [
             f"// Generated by pypto.ir.sve_codegen from RowSum '{self._func.name}'.",
             f"// Sums input prefix [0, n), 0 <= n <= {self._extent}; writes one FP32 result.",
-            "#include <stdint.h>",
-            "",
+            *self._prelude(),
             f"void {self.symbol}({', '.join([*params, 'int64_t n'])}) {{",
         ]
+        # The element expression is evaluated in fp32, exactly as the prologue
+        # tile ops round, and only then widened into the accumulator.
         if count == 1:
             lines += [
                 f"    {accumulator_type} sum = 0.0;",
                 "    for (int64_t i = 0; i < n; i++) {",
-                f"        sum += {source}[i];",
+                f"        sum += {element('i')};",
                 "    }",
             ]
         else:
@@ -665,11 +901,11 @@ class _RowSumEmitter(_KernelEmitter):
                 f"    for (; n - i >= {count}; i += {count}) {{",
                 "        #pragma clang loop vectorize(enable) interleave(disable)",
                 f"        for (int64_t lane = 0; lane < {count}; lane++) {{",
-                f"            partial[lane] += {source}[i + lane];",
+                f"            partial[lane] += {element('i + lane')};",
                 "        }",
                 "    }",
                 "    for (; i < n; i++) {",
-                f"        partial[i % {count}] += {source}[i];",
+                f"        partial[i % {count}] += {element('i')};",
                 "    }",
             ]
             terms = [f"partial[{i}]" for i in range(count)]
