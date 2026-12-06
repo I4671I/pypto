@@ -2,7 +2,9 @@
 
 `pypto.ir.sve_codegen` lowers early Tile IR to C kernels for Arm CPUs with SVE,
 such as Kunpeng 920F. PyPTO emits portable element-wise or single-row reduction C loops plus the target
-flags; the C compiler's loop vectorizer turns the loop into SVE instructions.
+flags; the C compiler's loop vectorizer turns the loop into SVE instructions. A single FP32
+matrix multiplication uses SME outer products on SME targets and a portable FMA loop elsewhere
+(see [Matrix Multiplication](#matrix-multiplication)).
 
 ## Pipeline
 
@@ -71,15 +73,17 @@ execution evidence on those hosts. `cpu_target=SVETargetConfig(...)` selects an
 explicit SVE target. Source-only cross compilation uses `compile_to_files` as
 before; creating an executable callable requires matching host capabilities.
 
-The callable accepts contiguous CPU `torch.float32` vectors and the single-row
-matrices described in the RowSum section below. A `pl.Scalar[pl.FP32]`
+The callable accepts contiguous CPU `torch.float32` vectors, the single-row
+matrices described in the RowSum section below, and the 2-D matrices of a matmul
+kernel. A `pl.Scalar[pl.FP32]`
 parameter takes a Python `float` or `int` (not `bool`) at every call, rounded to
 float32 as the tile op converts its scalar; one compiled kernel serves every
 value. Kernels with scalar parameters always use the checked Python dispatch.
 Passing every argument writes outputs in place and returns `None`. Omitting all
 `Out` parameters allocates them and returns the IR return values in declared
 order. Writable tensors must not overlap any other argument. Autograd tensors,
-wrong shapes, wrong devices, and wrong dtypes are rejected before native entry.
+negative views (such as `complex.conj().imag`), wrong shapes, wrong devices, and
+wrong dtypes are rejected before native entry.
 
 For direct JIT execution, use `RunConfig(strategy=ir.OptimizationStrategy.CPUSVE)`:
 
@@ -117,8 +121,9 @@ every call, including when the same tensor object has been resized or rebound.
 `build.json` records the compiler invocation and output. Explicit SVE execution
 checks Linux HWCAP and the current thread's VL before every dispatch. The system
 library handle and function bindings are prepared lazily and reused within the
-process; capability bits and thread-local vector lengths are never cached. Streaming SME
-execution is not implemented. NPU platform, distributed execution, compile
+process; capability bits and thread-local vector lengths are never cached. SME matmul
+targets check SME support the same way. Element-wise kernels built with `streaming=True`
+remain source-only. NPU platform, distributed execution, compile
 profiling, and PTOAS dumps are rejected for this CPU path.
 
 ### Optional native CPU dispatch
@@ -139,6 +144,8 @@ The optional module requires a C++20-capable compiler for current Torch headers.
 The compiler core continues to use C++17. Rebuild the module after changing the
 Torch wheel; a missing or mismatched module uses the checked Python path.
 Full calls of tensor-only signatures with 1–8 parameters use native dispatch.
+Matmul kernels and kernels built for an SME target keep the Python path: the
+dispatcher knows only the length-`n` ABI, and its target check covers SVE alone.
 Custom tensor subclasses,
 allocating calls, and larger signatures retain the Python path. Tensor metadata,
 current storage pointers, and writable overlaps are rechecked on every dispatch.
@@ -319,17 +326,21 @@ on the CPU, working set, and operator, so measure it before selecting a target.
 | `prefetch_distance` | `0` | Read-only window lookahead in FP32 elements; nonnegative int64, requires blocking |
 | `row_sum_accumulators` | `64` | Independent reduction chains; powers of two 1–256; 1 preserves input order |
 | `row_sum_acc_dtype` | `"float64"` | Internal RowSum accumulation precision; also accepts `"float32"`; tensors remain FP32 |
+| `link_flags` | `()` | Tuple of extra driver flags placed after the source when the runtime links the library |
 
 `SVETargetConfig.native()` sets `compiler="cc"`, `march="native"`, and
 `vector_bits=None`. It is intended for compiling and running on the same host.
+`SVETargetConfig.sme(compiler)` selects SME matmul kernels; see
+[Matrix Multiplication](#matrix-multiplication).
 
 A binary built with a fixed `vector_bits` is only correct when the executing
 thread runs at exactly that vector length. Linux `prctl(PR_SVE_SET_VL)` can
 lower the length per thread for 128/256-bit experiments.
 
-`streaming=True` is the hook for future SME matrix kernels. The kernel gets the
-`__arm_streaming` attribute, and the compiler brackets it with
-`smstart`/`smstop`. Element-wise kernels use non-streaming mode.
+`streaming=True` gives element-wise kernels the `__arm_streaming` attribute, so
+they must be entered in streaming mode. A `ctypes` caller cannot do that, so the
+CPU runtime does not execute such kernels. SME matmul kernels keep an ordinary
+non-streaming entry instead and reject `streaming=True`.
 
 ## Build Config
 
@@ -339,13 +350,15 @@ lower the length per thread for 128/256-bit experiments.
 | --- | ------- |
 | `kernel` / `symbol` / `source` | IR function name, C symbol (`<func>_kernel`), source file |
 | `params` | Name, direction, dtype, shape, and `kind` (`"tensor"`, or `"scalar"` with shape `[]`) of each parameter, in call order |
-| `n` | Tile length; the value to pass as the trailing `int64_t n` argument |
+| `n` | Tile length; the value to pass as the trailing `int64_t n` argument (absent for matmul, whose entry takes only the tensor pointers) |
 | `compiler` / `flags` | Compiler driver and flags: those of `SVETargetConfig`, plus `-ffp-contract=off` when an add/sub or RowSum accumulation consumes a product or quotient |
+| `link_flags` | `SVETargetConfig.link_flags`, appended to the link command; a portable matmul adds `-lm` for `fmaf` |
 | `streaming` | Whether the kernel is `__arm_streaming` |
 | `loop_block_size` / `restrict_writes` | Optional blocking and writable-pointer aliasing settings |
 | `prefetch_distance` | Optional bounded input-prefetch lookahead in FP32 elements |
 | `return_indices` | Parameter indices aliased by the IR return values, in order |
-| `operation` / `row_sum_accumulators` / `row_sum_acc_dtype` | RowSum-only reduction marker, effective accumulator count, and internal precision |
+| `operation` / `row_sum_accumulators` / `row_sum_acc_dtype` | `"row_sum"` marker, effective accumulator count, and internal precision |
+| `operation` / `engine` / `matmul` | `"matmul"` marker, `"sme"` or `"portable"`, and `m`/`n`/`k` with the parameter, offset and shape of the `lhs`, `rhs` and `out` windows |
 
 ## Single-row RowSum
 
@@ -415,14 +428,137 @@ compiled(a, c)
 assert c.item() == 153
 ```
 
+## Matrix Multiplication
+
+A single FP32 `tile.matmul` of two loaded windows is supported. The body must be
+what `pl.matmul(a, b)` lowers to, or the same explicit tile code: two
+`tile.load`s of read-only 2-D parameters, one `tile.matmul` of those tiles, one
+`tile.store` of the product into a writable parameter, and the return of the
+stored tensor. Every tensor parameter must be a dense row-major array: a
+`TensorView` with a DN layout, a non-row-major stride on an axis longer than 1,
+or a `valid_shape` smaller than the shape is rejected. The store must be a plain
+overwrite, so `pre_relu=True`, `pre_quant` or `atomic=pl.AtomicType.Add` are
+rejected too; the explicit defaults `atomic=None_`, `st_phase=Unspecified` and
+`pre_relu=False` are accepted.
+
+```python
+@pl.jit.incore
+def matmul_cpu(
+    a: pl.Tensor[[13, 7], pl.FP32], b: pl.Tensor[[7, 19], pl.FP32],
+    c: pl.Out[pl.Tensor[[13, 19], pl.FP32]],
+) -> pl.Tensor[[13, 19], pl.FP32]:
+    x = pl.load(a, [0, 0], [13, 7])
+    y = pl.load(b, [0, 0], [7, 19])
+    c = pl.store(pl.matmul(x, y), [0, 0], c)
+    return c
+```
+
+`ConvertTensorToTileOps` pads `pl.matmul` operands to Ascend box sizes (a
+`13x7` operand becomes a `16x7` tile with `valid_shape=[13, 7]`). The CPU kernel
+reads, multiplies and writes only the valid rectangles. The product sums over the
+left operand's valid K; the right operand's valid K may be wider, as `tile.matmul`
+allows, and only its first K rows are read. Loads and the store may
+start at any static offset: the kernel addresses each window through its origin
+and its parameter's row stride, and leaves the rest of the output untouched.
+
+**Numerics.** Every output element is the K-ordered chain
+`acc = fmaf(a[i][q], b[q][j], acc)` for `q = 0 .. K-1`, starting from `acc = +0.0`.
+Both engines follow it exactly, so their results are bit-identical and do not
+depend on `-ffp-contract`. NaN results are the one exception: both engines
+produce a NaN, but `FMOPA` writes the default NaN, while `fmaf` (with Linux's
+default `FPCR.DN=0`) keeps an input NaN's payload and sign. The default NaN is
+`0x7fc00000` under Linux's default `FPCR.AH=0`; a `FEAT_AFP` core running with
+`FPCR.AH=1` sets its sign bit.
+Subnormal, signed-zero, overflow and invalid-operation results agree bit for bit
+on the LSKP SME cores we measured. Torch's CPU matmul sums in a different order;
+compare with Torch using an error bound, or with the FMA chain bit for bit.
+
+| Engine | Selected when | Kernel |
+| ------ | ------------- | ------ |
+| `sme` | `march` enables SME, e.g. `SVETargetConfig.sme()` | `FMOPA` outer products accumulated in the four FP32 ZA tiles |
+| `portable` | any other target (`native`, `armv8.2-a+sve`) | Row-by-row `fmaf` loop that the C compiler vectorizes along N |
+
+The SME kernel computes one `2T x 2T` output block per pass, where `T = SVL / 32`.
+Each K step loads two A and two B vectors and issues four `FMOPA`s into
+`za0`–`za3`, one load per outer product. Row and column predicates mask
+everything beyond `M` and `N`, so every positive shape uses the same loop.
+`FMOPA` takes A column vectors, which a row-major A stores with a stride, so the
+non-streaming entry first transposes A into K-major panels of `2T` rows, with
+zeros past `M`, in a workspace it allocates per call. The workspace size depends
+on the run-time SVL, which the entry reads with `svcntsw()`; one build serves
+every SVL. The FMOPA routine is `__arm_locally_streaming __arm_new("za")`: it
+keeps the ordinary C calling convention, and the compiler enters streaming mode
+and enables ZA around its body.
+
+```c
+__arm_new("za") __arm_locally_streaming
+static __attribute__((noinline)) void mm_sme_tiles(const float* ap, const float* b, float* c) {
+    ...
+            for (uint64_t q = 0; q < 7; ++q) {
+                const svfloat32_t a0 = svld1_f32(all, a_panel + q * panel);
+                const svfloat32_t a1 = svld1_f32(all, a_panel + q * panel + t);
+                const svfloat32_t b0 = svld1_f32(pn0, b + q * 19 + j);
+                const svfloat32_t b1 = svld1_f32(pn1, b + q * 19 + j1);
+                svmopa_za32_f32_m(0, pm0, pn0, a0, b0);
+                svmopa_za32_f32_m(1, pm0, pn1, a0, b1);
+                svmopa_za32_f32_m(2, pm1, pn0, a1, b0);
+                svmopa_za32_f32_m(3, pm1, pn1, a1, b1);
+            }
+    ...
+}
+
+int mm_kernel(const float* restrict a, const float* restrict b, float* restrict c) {
+    const uint64_t panel = 2 * svcntsw();
+    ...  // allocate and pack A, call mm_sme_tiles, free
+}
+```
+
+The C entry returns 0, or 1 when the workspace cannot be allocated; the CPU
+callable then raises `MemoryError`. Inputs may alias each other, but the output
+must not overlap either input. Matmul calls always use the checked Python
+dispatch, because the optional native dispatcher only knows the length-`n` ABI.
+
+Compile SME kernels with `ir.compile` and an SME target. They need Clang 18 or
+later with `compiler-rt`, such as BiSheng Clang 19 on Kunpeng:
+
+```python
+target = sve_codegen.SVETargetConfig.sme("/path/to/bisheng/bin/clang")
+compiled = ir.compile(program, strategy=ir.OptimizationStrategy.CPUSVE, cpu_target=target)
+compiled(a, b, c)
+```
+
+`SVETargetConfig.sme()` sets `march="armv8.2-a+sme"`, `vector_bits=None` and
+`link_flags=("--rtlib=compiler-rt", "-Wl,-z,defs")`. Non-streaming code keeps the
+baseline ISA, so the entry does not need non-streaming SVE. A fixed `vector_bits`
+is rejected for SME matmul: Clang applies `-msve-vector-bits` to streaming code as
+well, so the FMOPA loop would assume that SVL while the entry packs A for the SVL
+the CPU reports. The compiler calls
+the SME ABI routines `__arm_tpidr2_save` and `__arm_get_current_vg`, which a
+libgcc older than GCC 14 lacks; `-z defs` turns a missing routine into a build
+error, reported with a hint. Before every call the runtime requires Linux
+`HWCAP2_SME` and `HWCAP2_SME_F32F32` and a successful `prctl(PR_SME_GET_VL)` on
+the calling thread; any SVL is accepted. `@pl.jit` CPU compilation uses the
+native target and therefore the portable engine.
+
+Not supported yet: transposed operands (`a_trans`/`b_trans`, which lower to
+`tile.transpose_view`), `tile.matmul_acc`, batched matmul, element-wise ops
+before or after the matmul, scalar or non-2-D parameters, and non-FP32 data.
+The element-wise `loop_block_size`/`prefetch_distance` options and
+`streaming=True` are rejected for matmul kernels.
+
 ## Current Limits
 
 Unsupported IR raises `ValueError` that names the function and the construct:
 
-- dtype other than FP32, dynamic shapes, or shapes outside the supported vector/RowSum paths
-- partially valid tiles (`valid_shape != shape`) and windows outside the tensor
+- dtype other than FP32, dynamic shapes, or shapes outside the supported vector, RowSum
+  and matmul paths
+- element-wise and RowSum loads of partially valid tiles (`valid_shape != shape`;
+  matmul accepts padded loads), and windows outside the tensor
+- tensor parameters with a non-default `TensorView` (DN layout, a non-row-major stride
+  on an axis longer than 1, or a smaller `valid_shape`), and `tile.store` options other
+  than the explicit defaults `atomic=None_`, `st_phase=Unspecified` and `pre_relu=False`
 - operators outside load/store, ReLU, the four binary and four tile-by-scalar
-  ops, and the RowSum pattern above
+  ops, and the RowSum and matmul patterns above
 - control flow (`for`/`if`), non-FP32 or non-input scalar parameters, computed
   scalar expressions, and non-InCore functions
 - a load from a tensor that an earlier store in the same function wrote
@@ -439,3 +575,10 @@ Squared difference, AXPY with a runtime scalar, constant scalars, and dot
 products run on the host as well; an AXPY element whose result differs under
 FMA contraction checks that `-ffp-contract=off` is applied. SVE instruction
 selection and performance must be verified on the target CPU.
+
+Matmul tests check the generated SME and portable sources, the window offsets,
+the rejected forms, and the SME capability checks. The portable kernel runs on
+the host and must match the FP32 FMA chain bit for bit; an emulated reference
+(exact FP64 products, round-to-odd sums) supplies those bits. Setting
+`PYPTO_TEST_SME_CC` to an SME-capable Clang on an SME host also runs the SME
+kernel at SVLs of 128, 256 and 512 bits where the CPU offers them.

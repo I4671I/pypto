@@ -145,6 +145,12 @@ class NativeCPUProgram {
       if (tensor.requires_grad()) {
         throw nb::value_error(("Parameter '" + names_[i] + "' requires requires_grad=False").c_str());
       }
+      // A negative view (for example complex.conj().imag) is contiguous but
+      // stores the negated values, so its raw memory has the wrong sign.
+      if (tensor.is_neg()) {
+        throw nb::value_error(
+            ("Parameter '" + names_[i] + "' is a negative view; pass tensor.resolve_neg() instead").c_str());
+      }
       // Read current pointers on every call: resize_/set_ can change the storage
       // of an existing Tensor object between executions.
       pointers[i] = static_cast<float*>(tensor.data_ptr());
@@ -198,7 +204,7 @@ class NativeCPUProgram {
   void CheckTarget() const {
     if (!requires_sve_) return;
 #if defined(__linux__) && defined(__aarch64__)
-    constexpr unsigned long kHwcapSve = 1UL << 22;
+    constexpr std::uint64_t kHwcapSve = std::uint64_t{1} << 22;
     constexpr int kGetSveVectorLength = 51;
     if (!(getauxval(AT_HWCAP) & kHwcapSve)) {
       RaiseRuntimeError("CPU runtime requires SVE, but Linux HWCAP reports no SVE support");
@@ -238,6 +244,8 @@ class NativeCPUProgram {
 NB_MODULE(_cpu_runtime, module) {
   module.attr("torch_version") = PYPTO_CPU_TORCH_VERSION;
   module.attr("supports_row_matrices") = true;
+  // Python falls back to checked dispatch for modules built before this check.
+  module.attr("rejects_negative_views") = true;
   nb::class_<NativeCPUProgram>(module, "NativeCPUProgram")
       .def(nb::init<std::uintptr_t, nb::object, std::vector<std::string>, std::vector<std::int64_t>,
                     std::vector<std::pair<std::size_t, std::size_t>>, std::int64_t, int, bool,

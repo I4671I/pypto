@@ -10,8 +10,10 @@
 """C code generation for Kunpeng 920F SVE/SME from early Tile IR.
 
 The CPU backend reuses the generic frontend passes and stops at early Tile IR
-(``OptimizationStrategy.CPUSVE``). Each InCore function becomes one C kernel
-whose element-wise loop the C compiler auto-vectorizes for SVE. See
+(``OptimizationStrategy.CPUSVE``). Each InCore function becomes one C kernel.
+Element-wise and RowSum loops are auto-vectorized for SVE by the C compiler; a
+single FP32 matrix multiplication uses SME outer products (``FMOPA``) when the
+target enables SME, and a portable fused multiply-add loop otherwise. See
 ``docs/en/dev/codegen/03-sve_codegen.md``.
 """
 
@@ -20,7 +22,7 @@ import math
 import os
 import re
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
@@ -38,6 +40,8 @@ _STORE_OP = _ir_core.get_op("tile.store").name
 _RELU_OP = _ir_core.get_op("tile.relu").name
 _ROW_SUM_OP = _ir_core.get_op("tile.row_sum").name
 _CREATE_OP = _ir_core.get_op("tile.create").name
+_MATMUL_OP = _ir_core.get_op("tile.matmul").name
+_TRANSPOSE_VIEW_OP = _ir_core.get_op("tile.transpose_view").name
 # Element-wise binary tile ops and their C operators. All supported dtypes are
 # IEEE-754 floating point, where C's operators have the same per-element
 # rounding as the tile op, so CPU results stay bit-exact against a float32
@@ -77,6 +81,13 @@ _C_RESERVED = frozenset(
     "_Imaginary _Noreturn _Static_assert _Thread_local asm typeof typeof_unqual alignas alignof "
     "bool constexpr false nullptr static_assert thread_local true NULL linux unix".split()
 )
+# tile.store kwargs whose value restates a plain overwrite; any other value of
+# these, or any other kwarg, changes what the store writes or is Ascend-only.
+_NEUTRAL_STORE_OPTIONS: dict[str, object] = {
+    "atomic": _ir_core.AtomicType.None_,
+    "st_phase": _ir_core.STPhase.Unspecified,
+    "pre_relu": False,
+}
 # Name families a parameter must not take:
 # - the <stdint.h> typedefs (int64_t, uint_fast8_t, intptr_t, ...);
 # - its limit and constant macros (INT64_MAX, INT_LEAST8_MIN, UINTPTR_MAX,
@@ -97,6 +108,22 @@ _C_RESERVED_RE = re.compile(
 
 # -msve-vector-bits accepts the power-of-two SVE lengths only.
 _SVE_VECTOR_BITS = (128, 256, 512, 1024, 2048)
+
+# Matmul engines; see _MatmulEmitter. Both compute every output element as the
+# same K-ordered chain of fused multiply-adds starting from +0.0, so they give
+# identical results and the portable one is a reference for the SME one.
+MATMUL_ENGINE_SME = "sme"
+MATMUL_ENGINE_PORTABLE = "portable"
+# The largest SME streaming vector is 2048 bits, 64 FP32 lanes. A packed row
+# panel spans two ZA tiles, so it never has more rows than this bound.
+_MAX_SME_PANEL_ROWS = 2 * 2048 // 32
+# Byte counts the generated kernels compute in uint64_t arithmetic must stay
+# far below 2**64; this also keeps every element offset a valid int64.
+_MAX_MATMUL_BYTES = 2**62
+# Columns of A (the K dimension) transposed per packing step. One step of a
+# row panel writes at most 128 x 64 FP32 values (32 KiB), which stays in L1, so
+# the strided writes of the transposition do not evict each other.
+_MATMUL_PACK_K_BLOCK = 64
 
 # Names the kernel body itself uses; parameters must not shadow them.
 _LOOP_INDEX = "i"
@@ -124,7 +151,8 @@ class SVETargetConfig:
             vector-length-agnostic code.
         compiler: C compiler driver recorded in the build config.
         march: ``-march`` value. It must enable SVE, and SME when
-            ``streaming`` is set.
+            ``streaming`` is set. A matmul kernel uses SME outer products
+            when it includes ``+sme`` and a portable FMA loop otherwise.
         opt_level: Optimization flag.
         interleave: Emit ``interleave(enable)`` in the loop pragma. Disabled by
             default: the SVE predicated loop already covers the tail without a
@@ -144,6 +172,8 @@ class SVETargetConfig:
             by a balanced tree. One selects ordered sequential accumulation.
         row_sum_acc_dtype: Internal RowSum accumulator precision. Defaults to
             float64 for accuracy; input and output tensors remain float32.
+        link_flags: Extra driver flags placed after the source when the CPU
+            runtime links the shared library, e.g. ``--rtlib=compiler-rt``.
     """
 
     vector_bits: int | None = 512
@@ -157,13 +187,65 @@ class SVETargetConfig:
     prefetch_distance: int = 0
     row_sum_accumulators: int = 64
     row_sum_acc_dtype: str = "float64"
+    link_flags: tuple[str, ...] = ()
 
     @classmethod
     def native(cls) -> "SVETargetConfig":
         """Build for the current CPU, including hosts without SVE."""
         return cls(compiler="cc", march="native", vector_bits=None)
 
+    @classmethod
+    def sme(cls, compiler: str = "clang") -> "SVETargetConfig":
+        """Build SME matmul kernels for Linux hosts with SME FP32 outer products.
+
+        The kernels use the Arm C Language Extensions for SME (``arm_sme.h``,
+        ``__arm_locally_streaming``, ``__arm_new("za")``), which need Clang 18
+        or later (BiSheng Clang 19 on Kunpeng). The compiler calls the SME
+        ABI support routines ``__arm_tpidr2_save`` and ``__arm_get_current_vg``;
+        a libgcc older than GCC 14 lacks them, so the library links Clang's
+        ``compiler-rt``, and ``-z defs`` reports a missing routine at build
+        time instead of at ``dlopen``. Non-streaming code keeps the baseline
+        ISA (no ``+sve``), and the streaming vector length is read at run
+        time, so one build serves every SVL.
+
+        Args:
+            compiler: Clang driver, e.g. the BiSheng ``clang`` path
+
+        Returns:
+            A vector-length-agnostic ``armv8.2-a+sme`` target
+        """
+        return cls(
+            compiler=compiler,
+            march="armv8.2-a+sme",
+            vector_bits=None,
+            link_flags=("--rtlib=compiler-rt", "-Wl,-z,defs"),
+        )
+
+    @property
+    def uses_sme(self) -> bool:
+        """Whether ``march`` leaves SME enabled.
+
+        ``+sme`` and the extensions named after it (``+sme2``, ``+sme-f64f64``)
+        or after streaming SVE (``+ssve-fp8fma``) enable SME. Modifiers apply
+        left to right, as in GCC and Clang: ``+nosme`` cancels every earlier SME
+        extension, while ``+nosme2`` drops only SME2 and leaves the base SME it
+        implied. Disabling one of SME's own prerequisites (``+nobf16`` in Clang)
+        is not modelled; the executable presets never do it.
+        """
+        enabled: set[str] = set()
+        for modifier in self.march.split("+")[1:]:
+            if modifier == "nosme":
+                enabled.clear()
+            elif modifier.startswith(("nosme", "nossve-")):
+                enabled.discard(modifier[2:])
+            elif modifier.startswith(("sme", "ssve-")):
+                enabled.update(("sme", modifier))
+        return "sme" in enabled
+
     def __post_init__(self) -> None:
+        # Exact type checks, like the fields below: a list would make the frozen config unhashable.
+        if type(self.link_flags) is not tuple or any(type(flag) is not str for flag in self.link_flags):
+            raise ValueError(f"link_flags must be a tuple of strings, got {self.link_flags!r}")
         count = self.row_sum_accumulators
         if self.row_sum_acc_dtype not in ("float32", "float64"):
             raise ValueError("row_sum_acc_dtype must be 'float32' or 'float64'")
@@ -191,7 +273,7 @@ class SVETargetConfig:
             raise ValueError(f"restrict_writes must be bool, got {self.restrict_writes!r}")
         if self.vector_bits is not None and self.vector_bits not in _SVE_VECTOR_BITS:
             raise ValueError(f"vector_bits must be one of {_SVE_VECTOR_BITS} or None, got {self.vector_bits}")
-        if self.streaming and "+sme" not in self.march:
+        if self.streaming and not self.uses_sme:
             raise ValueError(
                 f"streaming kernels need an SME-enabled march such as 'armv9-a+sme', got '{self.march}'"
             )
@@ -393,6 +475,7 @@ class _KernelEmitter:
                 c_params.append(f"float {name}")
                 continue
             shape = self._parameter_shape(param_type, param.name_hint)
+            self._check_dense_layout(param.name_hint, param_type)
             self._param_shapes[param.unique_id] = shape
             self._param_extents[param.unique_id] = shape[-1]  # vectors or one-row matrices
             self._tensor_aliases[param.unique_id] = param.unique_id
@@ -403,6 +486,58 @@ class _KernelEmitter:
             )
             c_params.append(f"{param_type.dtype.to_c_type_string()}* {qualifier}{name}")
         return c_params
+
+    def _check_dense_layout(self, name: str, param_type: _ir_core.TensorType) -> None:
+        """Reject tensor views that the generated C would address incorrectly.
+
+        Every kernel indexes a tensor parameter as a dense row-major array of
+        its full static shape. A DN (column-major) or strided view keeps the
+        elements elsewhere, and a valid_shape smaller than the shape limits
+        what may be read, so accepting either would silently read or write
+        the wrong elements. A view that restates the default (ND, the
+        row-major strides or none, the full valid shape or none) is accepted.
+        """
+        view = param_type.tensor_view
+        if view is None:
+            return
+        dims = [d.value for d in param_type.shape if isinstance(d, _ir_core.ConstInt)]
+        strides = [s.value if isinstance(s, _ir_core.ConstInt) else None for s in view.stride]
+        valid = [v.value if isinstance(v, _ir_core.ConstInt) else None for v in view.valid_shape]
+        # An axis of extent 1 is never stepped along, so its stride cannot
+        # change which elements are addressed ([1, 16] with strides [32, 1] is
+        # still the dense row 0..15).
+        row_major = [math.prod(dims[i + 1 :]) for i in range(len(dims))]
+        misplaced = bool(strides) and (
+            len(strides) != len(dims)
+            or any(size > 1 and stride != dense for size, stride, dense in zip(dims, strides, row_major))
+        )
+        if view.layout != _ir_core.TensorLayout.ND or misplaced or (valid and valid != dims):
+            raise self._error(
+                f"parameter '{name}' has type {param_type}; CPU kernels need dense row-major tensors "
+                "(layout ND, row-major strides, valid_shape equal to the shape)"
+            )
+
+    def _check_plain_store(self, call: _ir_core.Call) -> None:
+        """Reject tile.store forms that do more than overwrite the destination window.
+
+        The kernels write each stored element with a plain assignment, so a
+        store option that changes the written value (pre_relu, pre_quant) or
+        combines it with the old contents (atomic add) would silently lose
+        its meaning. Ascend-only synchronization options are rejected too,
+        since such a kernel was not written for the CPU.
+        """
+        # FlattenTileNdTo2D passes an ND partition shape as a fourth argument.
+        if len(call.args) != 3:
+            raise self._error("tile.store with an ND partition shape is not supported; store a 2-D tile")
+        for key, value in call.kwargs.items():
+            # Explicit defaults (a plain overwrite, no unit-flag phase, no ReLU)
+            # restate what the kernel does anyway.
+            if key in _NEUTRAL_STORE_OPTIONS and value == _NEUTRAL_STORE_OPTIONS[key]:
+                continue
+            raise self._error(
+                f"tile.store option {key}={value!r} is not supported: CPU kernels overwrite the "
+                "destination with the stored tile"
+            )
 
     def _param_operand(self, expr: _ir_core.Expr, role: str) -> tuple[int, str, int]:
         """Return (parameter id, C name, extent) of the parameter a tensor operand names."""
@@ -465,6 +600,7 @@ class _KernelEmitter:
 
     def _emit_store(self, var: _ir_core.Var, call: _ir_core.Call) -> None:
         # tile.store(tile, offsets, output_tensor) -> the updated output tensor
+        self._check_plain_store(call)
         tile, offsets, tensor = call.args
         value = self._tile_operand(tile)
         param_id, name, tensor_extent = self._param_operand(tensor, "tile.store destination")
@@ -660,10 +796,10 @@ class _KernelEmitter:
         """Return the target flags plus any this kernel needs. Call after :meth:`emit`."""
         return [*self._target.compile_flags(), *([_NO_CONTRACT_FLAG] if self._contractible else [])]
 
-    def build_config(self) -> dict[str, object]:
-        """Describe how to compile and call the kernel. Call after :meth:`emit`.
+    def _param_records(self) -> list[dict[str, object]]:
+        """Describe every parameter in call order. Call after :meth:`_bind_params`.
 
-        Each parameter records ``kind``: ``"tensor"`` (passed as a pointer) or
+        Each record has ``kind``: ``"tensor"`` (passed as a pointer) or
         ``"scalar"`` (an fp32 value with shape ``[]``).
         """
         params: list[dict[str, object]] = []
@@ -680,22 +816,31 @@ class _KernelEmitter:
                     "kind": "scalar" if is_scalar else "tensor",
                 }
             )
+        return params
+
+    def _return_indices(self) -> list[int]:
+        """Return the parameter index each IR return value aliases, in return order."""
+        return [
+            next(i for i, p in enumerate(self._func.params) if p.unique_id == param_id)
+            for param_id in self._returns
+        ]
+
+    def build_config(self) -> dict[str, object]:
+        """Describe how to compile and call the kernel. Call after :meth:`emit`."""
         return {
             "kernel": self._func.name,
             "symbol": self.symbol,
             "source": f"{self._func.name}.c",
-            "params": params,
+            "params": self._param_records(),
             "n": self._extent,
             "compiler": self._target.compiler,
             "flags": self.compile_flags(),
+            "link_flags": list(self._target.link_flags),
             "streaming": self._target.streaming,
             "loop_block_size": self._target.loop_block_size,
             "restrict_writes": self._target.restrict_writes,
             "prefetch_distance": self._target.prefetch_distance,
-            "return_indices": [
-                next(i for i, p in enumerate(self._func.params) if p.unique_id == param_id)
-                for param_id in self._returns
-            ],
+            "return_indices": self._return_indices(),
         }
 
 
@@ -838,6 +983,7 @@ class _RowSumEmitter(_KernelEmitter):
 
     def _check_reduced_store(self, call: _ir_core.Call, reduced_id: int, destination: _ir_core.Var) -> None:
         """Require the store to write the reduced value to the output at offset [0, 0]."""
+        self._check_plain_store(call)
         value, offsets, tensor = call.args
         if (
             not isinstance(value, _ir_core.Var)
@@ -923,6 +1069,515 @@ class _RowSumEmitter(_KernelEmitter):
             row_sum_acc_dtype=self._target.row_sum_acc_dtype,
         )
         return config
+
+
+@dataclass(frozen=True)
+class _MatrixWindow:
+    """A static rectangle of a contiguous row-major 2-D tensor parameter.
+
+    Attributes:
+        param_id: ``unique_id`` of the parameter that holds the matrix
+        name: C name of that parameter
+        row: First row of the window in the parameter
+        col: First column of the window in the parameter
+        rows: Number of rows in the window (positive)
+        cols: Number of columns in the window (positive)
+        leading_dim: Elements between consecutive rows: the parameter's column
+            count, since CPU tensors are contiguous
+    """
+
+    param_id: int
+    name: str
+    row: int
+    col: int
+    rows: int
+    cols: int
+    leading_dim: int
+
+    @property
+    def base(self) -> int:
+        """Element offset of the window origin from the start of the parameter."""
+        return self.row * self.leading_dim + self.col
+
+    def describe(self) -> str:
+        return f"{self.name}[{self.row}:{self.row + self.rows}, {self.col}:{self.col + self.cols}]"
+
+    def pointer(self, name: str | None = None) -> str:
+        """Return a C pointer expression to the window origin, based on ``name``."""
+        name = name or self.name
+        return f"{name} + {self.base}" if self.base else name
+
+    def record(self) -> dict[str, object]:
+        return {"param": self.name, "offset": [self.row, self.col], "shape": [self.rows, self.cols]}
+
+
+# Identifiers the matmul kernel bodies declare or call. A parameter with one of
+# these names would shadow it inside the entry function, so it is renamed.
+_MATMUL_IDENTIFIERS = frozenset(
+    "i j q r i0 q0 q1 panel padded_rows ap ap_panel a_row a_iq b_row c_row malloc free svcntsw fmaf".split()
+)
+# Compiler options that fix the SVE or streaming vector length.
+_VECTOR_WIDTH_FLAGS = ("-msve-vector-bits", "-msve-streaming-vector-bits")
+# Object-like macros that the matmul kernels' extra headers define: <math.h>
+# (portable engine) and <stdlib.h> plus <arm_sme.h> (SME engine), as listed by
+# 'cc -dM -E' with glibc for GCC 10 and Clang 19, plus the C23 additions to
+# glibc's <math.h> (FP_INT_*, FP_LLOGB*, SNAN*) that compilers defaulting to
+# C23 expose, less the names _C_RESERVED and _C_RESERVED_RE already cover. A
+# parameter named NAN or EXIT_SUCCESS would be macro-expanded into something
+# that is not a declarator, so it is renamed. Other C libraries may define
+# more (MinGW's SVID DOMAIN, for instance); they are not CPU runtime targets.
+_MATMUL_HEADER_MACROS = frozenset(
+    "FP_FAST_FMA FP_FAST_FMAF FP_ILOGB0 FP_ILOGBNAN FP_INFINITE FP_NAN FP_NORMAL FP_SUBNORMAL FP_ZERO "
+    "HUGE_VAL HUGE_VALF HUGE_VALL INFINITY NAN MATH_ERREXCEPT MATH_ERRNO math_errhandling "
+    "FP_INT_UPWARD FP_INT_DOWNWARD FP_INT_TOWARDZERO FP_INT_TONEARESTFROMZERO FP_INT_TONEAREST "
+    "FP_LLOGB0 FP_LLOGBNAN SNAN SNANF SNANL "
+    "M_1_PI M_2_PI M_2_SQRTPI M_E M_LN10 M_LN2 M_LOG10E M_LOG2E M_PI M_PI_2 M_PI_4 M_SQRT1_2 M_SQRT2 "
+    "BIG_ENDIAN BYTE_ORDER LITTLE_ENDIAN PDP_ENDIAN EXIT_FAILURE EXIT_SUCCESS FD_SETSIZE NFDBITS "
+    "MB_CUR_MAX RAND_MAX WCONTINUED WEXITED WNOHANG WNOWAIT WSTOPPED WUNTRACED "
+    "svcvtnt_bf16_f32_x svcvtnt_bf16_x svcvtnt_f16_f32_x svcvtnt_f16_x svcvtnt_f32_f64_x svcvtnt_f32_x "
+    "svcvtxnt_f32_f64_x svcvtxnt_f32_x".split()
+)
+
+
+class _MatmulEmitter(_KernelEmitter):
+    """Lower one FP32 ``tile.matmul`` of two loaded windows to a C kernel.
+
+    The body must be what ``ConvertTensorToTileOps`` produces for ``pl.matmul``
+    (or the equivalent explicit ``pl.load`` / ``pl.matmul`` / ``pl.store``
+    code): ``tile.load`` of two read-only 2-D parameters, one ``tile.matmul``
+    of those tiles, one ``tile.store`` of the product into a writable
+    parameter, and a return of the stored tensor. Loads may be padded
+    (``shape`` larger than ``valid_shape``, as Ascend's Mat and Acc boxes are)
+    and may start at any static offset; only the valid rectangles are read,
+    multiplied and written. Transposed views, accumulating matmuls, element-wise
+    prologues and epilogues are rejected.
+
+    ``tile.matmul`` accumulates FP32 products from zero along K. Both engines
+    evaluate each output element as ``acc = fmaf(a[i][q], b[q][j], acc)`` for
+    ``q = 0 .. K-1`` from ``acc = +0.0``: FMOPA updates each ZA element with
+    one fused multiply-add per outer product, and the portable loop calls
+    ``fmaf`` explicitly, so the two engines agree bit for bit and no
+    ``-ffp-contract`` setting can change either. NaN results are the one
+    exception: FMOPA writes the default NaN, whereas ``fmaf`` under Linux's
+    default FPCR.DN=0 propagates an input NaN's payload and sign. The default
+    NaN is 0x7fc00000 under Linux's default FPCR.AH=0; a FEAT_AFP core running
+    with FPCR.AH=1 sets its sign bit. Measured on an LSKP SME core, subnormal,
+    signed-zero, overflow and invalid-operation results agree bit for bit.
+
+    The C entry ``int <func>_kernel(<tensor pointers in parameter order>)``
+    returns 0, or 1 when the SME engine cannot allocate its packing workspace.
+    Inputs may alias each other; the output must not overlap either input,
+    since it is written while they are read.
+    """
+
+    def __init__(self, func: _ir_core.Function, target: SVETargetConfig):
+        super().__init__(func, target)
+        self._engine = MATMUL_ENGINE_SME if target.uses_sme else MATMUL_ENGINE_PORTABLE
+        # Loaded tile var id -> the parameter window it holds.
+        self._windows: dict[int, _MatrixWindow] = {}
+        # Loaded tile var ids the matmul consumes.
+        self._used_tiles: set[int] = set()
+        self._operands: tuple[_MatrixWindow, _MatrixWindow, _MatrixWindow] | None = None
+
+    @property
+    def _tiles_symbol(self) -> str:
+        return f"{self._func.name}_sme_tiles"
+
+    def _reserved_identifiers(self) -> set[str]:
+        return {*_MATMUL_IDENTIFIERS, *_MATMUL_HEADER_MACROS, self._tiles_symbol, *_C_RESERVED}
+
+    def _parameter_shape(self, param_type: _ir_core.TensorType, name: str) -> list[int]:
+        dims = list(param_type.shape)
+        if len(dims) != 2 or not all(isinstance(d, _ir_core.ConstInt) for d in dims):
+            raise self._error(f"matmul parameter '{name}' must be a static 2-D matrix, got shape {dims}")
+        shape = [d.value for d in dims if isinstance(d, _ir_core.ConstInt)]
+        if min(shape) <= 0 or math.prod(shape) * 4 >= _MAX_MATMUL_BYTES:
+            raise self._error(f"matmul parameter '{name}' has unsupported shape {shape}")
+        return shape
+
+    def _static_pair(self, expr: _ir_core.Expr, what: str) -> tuple[int, int]:
+        values = _const_int_list(expr, what, self._func.name)
+        if len(values) != 2:
+            raise self._error(f"{what} must have two dimensions, got {values}")
+        return values[0], values[1]
+
+    # ------------------------------------------------------------- matching
+
+    def _valid_pair(self, var: _ir_core.Var, what: str) -> tuple[int, int]:
+        """Return the static 2-D valid shape of a tile-typed result."""
+        tile_type = var.type
+        if not isinstance(tile_type, _ir_core.TileType):
+            raise self._error(f"{what} must be a tile, got {tile_type}")
+        valid = tile_type.get_effective_tile_view().valid_shape
+        values = [v.value for v in valid if isinstance(v, _ir_core.ConstInt)]
+        if len(valid) != 2 or len(values) != 2:
+            raise self._error(f"{what} must have a static 2-D valid shape, got {[str(v) for v in valid]}")
+        return values[0], values[1]
+
+    def _load_window(self, var: _ir_core.Var, call: _ir_core.Call) -> None:
+        # tile.load(tensor, offsets, shapes, valid_shapes); shapes may be padded.
+        tensor, offsets, _shapes, _valid_shapes = call.args
+        if not isinstance(tensor, _ir_core.Var) or tensor.unique_id not in self._param_shapes:
+            raise self._error(f"matmul operands must be loaded from tensor parameters, got {tensor}")
+        name = self._param_names[tensor.unique_id]
+        if self._param_directions[tensor.unique_id] != _ir_core.ParamDirection.In:
+            raise self._error(
+                f"matmul operand '{name}' must be a read-only input: the kernel writes its output "
+                "while it still reads the operands"
+            )
+        row, col = self._static_pair(offsets, "tile.load offset")
+        # Type inference intersects the requested valid_shapes argument with
+        # the source's valid region, so the result type holds the rectangle
+        # the product may use.
+        rows, cols = self._valid_pair(var, "tile.load result")
+        window = _MatrixWindow(
+            tensor.unique_id, name, row, col, rows, cols, self._param_shapes[tensor.unique_id][1]
+        )
+        self._check_window(window, "tile.load")
+        self._windows[var.unique_id] = window
+
+    def _check_window(self, window: _MatrixWindow, op: str) -> None:
+        tensor_rows, tensor_cols = self._param_shapes[window.param_id]
+        if window.rows <= 0 or window.cols <= 0:
+            raise self._error(f"{op} window {window.describe()} is empty")
+        if (
+            window.row < 0
+            or window.col < 0
+            or window.row + window.rows > tensor_rows
+            or window.col + window.cols > tensor_cols
+        ):
+            raise self._error(
+                f"{op} window {window.describe()} exceeds '{window.name}' "
+                f"of shape {[tensor_rows, tensor_cols]}"
+            )
+
+    def _operand(self, expr: _ir_core.Expr, side: str) -> _MatrixWindow:
+        if not isinstance(expr, _ir_core.Var) or expr.unique_id not in self._windows:
+            raise self._error(f"the {side} matmul operand must be a tile loaded from a parameter, got {expr}")
+        self._used_tiles.add(expr.unique_id)
+        return self._windows[expr.unique_id]
+
+    def _check_matmul(self, var: _ir_core.Var, call: _ir_core.Call) -> tuple[_MatrixWindow, _MatrixWindow]:
+        lhs_expr, rhs_expr = call.args
+        lhs, rhs = self._operand(lhs_expr, "left"), self._operand(rhs_expr, "right")
+        # The product sums over the left operand's valid K. The right operand's
+        # valid K only has to cover it (tile.matmul allows a wider one), so the
+        # kernel reads its first K rows.
+        if lhs.cols > rhs.rows:
+            raise self._error(
+                f"matmul right operand {rhs.describe()} has {rhs.rows} valid rows, fewer than the "
+                f"{lhs.cols} columns of {lhs.describe()}"
+            )
+        rhs = replace(rhs, rows=lhs.cols)
+        result_type = var.type
+        if not isinstance(result_type, _ir_core.TileType) or result_type.dtype != DataType.FP32:
+            raise self._error(f"matmul must produce an FP32 tile, got {result_type}")
+        product = self._valid_pair(var, "tile.matmul result")
+        if product != (lhs.rows, rhs.cols):
+            raise self._error(
+                f"Internal error: tile.matmul result valid shape {list(product)} is not "
+                f"[{lhs.rows}, {rhs.cols}] for {lhs.describe()} @ {rhs.describe()}"
+            )
+        return lhs, rhs
+
+    def _check_store(
+        self, var: _ir_core.Var, call: _ir_core.Call, product_id: int, rows: int, cols: int
+    ) -> _MatrixWindow:
+        # tile.store(tile, offsets, output_tensor) -> the updated output tensor
+        self._check_plain_store(call)
+        value, offsets, tensor = call.args
+        if not isinstance(value, _ir_core.Var) or value.unique_id != product_id:
+            raise self._error("a matmul kernel may store only the matmul product")
+        if not isinstance(tensor, _ir_core.Var) or tensor.unique_id not in self._param_shapes:
+            raise self._error(f"tile.store destination must be a tensor parameter, got {tensor}")
+        name = self._param_names[tensor.unique_id]
+        if self._param_directions[tensor.unique_id] == _ir_core.ParamDirection.In:
+            raise self._error(f"tile.store writes '{name}', which is an input parameter; declare it pl.Out")
+        row, col = self._static_pair(offsets, "tile.store offset")
+        window = _MatrixWindow(
+            tensor.unique_id, name, row, col, rows, cols, self._param_shapes[tensor.unique_id][1]
+        )
+        self._check_window(window, "tile.store")
+        self._tensor_aliases[var.unique_id] = tensor.unique_id
+        return window
+
+    def _parse(self) -> tuple[_MatrixWindow, _MatrixWindow, _MatrixWindow]:
+        """Match load/load/matmul/store/return and return the (A, B, C) windows."""
+        product_id: int | None = None
+        operands: tuple[_MatrixWindow, _MatrixWindow] | None = None
+        out: _MatrixWindow | None = None
+        returned = False
+        body = self._func.body
+        for stmt in list(body) if isinstance(body, _ir_core.SeqStmts) else [body]:
+            if returned:
+                raise self._error("the return must be the last statement of a matmul kernel")
+            if isinstance(stmt, _ir_core.ReturnStmt):
+                self._check_return(stmt)
+                returned = True
+                continue
+            if not isinstance(stmt, _ir_core.AssignStmt) or not isinstance(stmt.value, _ir_core.Call):
+                raise self._error(f"{type(stmt).__name__} is not supported in a matmul kernel")
+            var, call = stmt.var, stmt.value
+            name = call.op.name
+            if name == _LOAD_OP and product_id is None:
+                self._load_window(var, call)
+            elif name == _MATMUL_OP and product_id is None:
+                operands = self._check_matmul(var, call)
+                product_id = var.unique_id
+            elif name == _STORE_OP and product_id is not None and out is None and operands is not None:
+                out = self._check_store(var, call, product_id, operands[0].rows, operands[1].cols)
+            elif name == _TRANSPOSE_VIEW_OP:
+                raise self._error(
+                    "transposed matmul operands (a_trans/b_trans) are not supported yet; "
+                    "pass row-major [M, K] and [K, N] matrices"
+                )
+            else:
+                raise self._error(
+                    f"operator {name} is not supported here: a matmul kernel loads its two operands, "
+                    "multiplies them once and stores the product once"
+                )
+        if operands is None or out is None or not returned:
+            raise self._error("a matmul kernel needs one tile.matmul whose product is stored and returned")
+        if not self._used_tiles.issuperset(self._windows):
+            raise self._error("every tile a matmul kernel loads must be a matmul operand")
+        # The callable allocates omitted outputs and returns the IR's return
+        # aliases, so returning any other tensor would hand back the wrong data.
+        if self._returns != [out.param_id]:
+            raise self._error(
+                f"a matmul kernel must return exactly the tensor its tile.store writes ('{out.name}')"
+            )
+        return operands[0], operands[1], out
+
+    # ------------------------------------------------------------------ output
+
+    def emit(self) -> str:
+        if self._target.streaming:
+            raise self._error("matmul kernels enter streaming mode internally; use streaming=False")
+        if self._target.loop_block_size or self._target.prefetch_distance:
+            raise self._error("matmul does not support the element-wise blocking/prefetch options")
+        # Clang applies -msve-vector-bits to streaming functions too, so the
+        # FMOPA loop could assume that length while the entry packs A for the
+        # streaming length the CPU reports; nothing ties the two together.
+        # link_flags reach the same compiler invocation, so they must not fix
+        # the length either; "=scalable" restates Clang's agnostic default.
+        width_flags = [
+            flag
+            for flag in self._target.link_flags
+            if flag.startswith(_VECTOR_WIDTH_FLAGS) and flag.partition("=")[2] != "scalable"
+        ]
+        if self._engine == MATMUL_ENGINE_SME and (self._target.vector_bits is not None or width_flags):
+            raise self._error(
+                "SME matmul needs a vector-length-agnostic target (vector_bits=None and no "
+                f"-msve-*vector-bits link flag, got {width_flags}): a fixed length would also fix "
+                "the streaming vector length the kernel assumes"
+            )
+        self._bind_params()
+        if self._scalar_names:
+            raise self._error("matmul kernels take tensor parameters only")
+        self._operands = self._parse()
+        lhs, rhs, out = self._operands
+        m, n, k = lhs.rows, rhs.cols, lhs.cols
+        # The SME workspace holds A padded to whole row panels.
+        if (m + _MAX_SME_PANEL_ROWS) * k * 4 >= _MAX_MATMUL_BYTES:
+            raise self._error(f"matmul of {m}x{k} and {k}x{n} is too large")
+        params = ", ".join(
+            f"{'const ' if direction == _ir_core.ParamDirection.In else ''}float* restrict "
+            f"{self._param_names[param.unique_id]}"
+            for param, direction in zip(self._func.params, self._func.param_directions)
+        )
+        lines = [
+            f"// Generated by pypto.ir.sve_codegen from InCore function '{self._func.name}' "
+            f"(matmul, {self._engine} engine).",
+            f"// {out.describe()} = {lhs.describe()} @ {rhs.describe()} in FP32. Each output element is",
+            "// the K-ordered chain of fused multiply-adds from +0.0. Returns 0, or 1 when the",
+            "// workspace cannot be allocated. The output must not overlap either input.",
+        ]
+        if self._engine == MATMUL_ENGINE_SME:
+            lines += self._sme_kernel(params, lhs, rhs, out)
+        else:
+            lines += self._portable_kernel(params, lhs, rhs, out)
+        return "\n".join(lines) + "\n"
+
+    def _portable_kernel(
+        self, params: str, lhs: _MatrixWindow, rhs: _MatrixWindow, out: _MatrixWindow
+    ) -> list[str]:
+        """Return a row-by-row FMA loop that the C compiler vectorizes along N.
+
+        Iterating q outside j keeps each output element's K order while the
+        inner loop streams one row of B; explicit fmaf fixes the rounding.
+        """
+        m, n, k = lhs.rows, rhs.cols, lhs.cols
+        interleave = "enable" if self._target.interleave else "disable"
+        return [
+            "#include <math.h>",
+            "#include <stdint.h>",
+            "",
+            f"int {self.symbol}({params}) {{",
+            f"    for (int64_t i = 0; i < {m}; i++) {{",
+            f"        float* c_row = {out.pointer()} + i * {out.leading_dim};",
+            f"        const float* a_row = {lhs.pointer()} + i * {lhs.leading_dim};",
+            f"        for (int64_t j = 0; j < {n}; j++) {{",
+            "            c_row[j] = 0.0f;",
+            "        }",
+            f"        for (int64_t q = 0; q < {k}; q++) {{",
+            "            const float a_iq = a_row[q];",
+            f"            const float* b_row = {rhs.pointer()} + q * {rhs.leading_dim};",
+            f"            #pragma clang loop vectorize(enable) interleave({interleave})",
+            f"            for (int64_t j = 0; j < {n}; j++) {{",
+            "                c_row[j] = fmaf(a_iq, b_row[j], c_row[j]);",
+            "            }",
+            "        }",
+            "    }",
+            "    return 0;",
+            "}",
+        ]
+
+    def _sme_kernel(
+        self, params: str, lhs: _MatrixWindow, rhs: _MatrixWindow, out: _MatrixWindow
+    ) -> list[str]:
+        """Return a packing entry plus a streaming FMOPA routine.
+
+        Let T = SVL / 32 FP32 lanes. Each pass computes a 2T x 2T output block
+        in the four FP32 ZA tiles (za0/za1: rows [i, i+T), columns [j, j+T) and
+        [j+T, j+2T); za2/za3: rows [i+T, i+2T)): per step q it loads two A
+        vectors and two B vectors and issues four FMOPA outer products, one
+        load per FMOPA. Row and column predicates mask everything past M and N,
+        so every positive shape uses the same loop.
+
+        FMOPA needs column vectors of A, which a row-major A stores with a
+        stride. The non-streaming entry therefore transposes A into K-major
+        panels of 2T rows: ap[i0 * K + q * 2T + r] = A[i0 + r][q], zero past M.
+        A panel's steps are then contiguous and every A load is full. The
+        workspace size depends on SVL, so the entry reads SVL with RDSVL
+        (``svcntsw``, valid outside streaming mode) and allocates it per call.
+        B and C keep their layout: a row of B or C is contiguous along N.
+
+        The routine is ``__arm_locally_streaming`` and ``__arm_new("za")``: it
+        keeps the ordinary C calling convention, and the compiler emits SMSTART
+        and SMSTOP around its body and owns ZA for its duration (committing any
+        caller's lazily saved ZA first). Keeping the entry non-streaming lets
+        malloc and the packing loop run as ordinary code.
+        """
+        m, n, k = lhs.rows, rhs.cols, lhs.cols
+        ldb, ldc, kb = rhs.leading_dim, out.leading_dim, _MATMUL_PACK_K_BLOCK
+        return [
+            "#include <arm_sme.h>",
+            "#include <stdint.h>",
+            "#include <stdlib.h>",
+            "",
+            "// ap: A packed by the entry; b, c: origins of the B and C windows.",
+            '__arm_new("za") __arm_locally_streaming',
+            f"static __attribute__((noinline)) void {self._tiles_symbol}("
+            "const float* ap, const float* b, float* c) {",
+            "    const uint64_t t = svcntw();  // FP32 lanes per streaming vector",
+            "    const uint64_t panel = 2 * t;",
+            "    const svbool_t all = svptrue_b32();",
+            f"    for (uint64_t i = 0; i < {m}; i += panel) {{",
+            f"        const float* a_panel = ap + i * {k};",
+            f"        const svbool_t pm0 = svwhilelt_b32_u64(i, {m});",
+            f"        const svbool_t pm1 = svwhilelt_b32_u64(i + t, {m});",
+            f"        const uint64_t rows0 = {m} - i < t ? {m} - i : t;",
+            f"        const uint64_t rows1 = {m} - i > t ? ({m} - i - t < t ? {m} - i - t : t) : 0;",
+            f"        for (uint64_t j = 0; j < {n}; j += panel) {{",
+            f"            const svbool_t pn0 = svwhilelt_b32_u64(j, {n});",
+            f"            const svbool_t pn1 = svwhilelt_b32_u64(j + t, {n});",
+            "            // A right half starting at or past N has an all-false predicate;",
+            "            // address it at j so no pointer leaves the B and C windows.",
+            f"            const uint64_t j1 = j + t < {n} ? j + t : j;",
+            "            svzero_za();",
+            f"            for (uint64_t q = 0; q < {k}; ++q) {{",
+            "                const svfloat32_t a0 = svld1_f32(all, a_panel + q * panel);",
+            "                const svfloat32_t a1 = svld1_f32(all, a_panel + q * panel + t);",
+            f"                const svfloat32_t b0 = svld1_f32(pn0, b + q * {ldb} + j);",
+            f"                const svfloat32_t b1 = svld1_f32(pn1, b + q * {ldb} + j1);",
+            "                svmopa_za32_f32_m(0, pm0, pn0, a0, b0);",
+            "                svmopa_za32_f32_m(1, pm0, pn1, a0, b1);",
+            "                svmopa_za32_f32_m(2, pm1, pn0, a1, b0);",
+            "                svmopa_za32_f32_m(3, pm1, pn1, a1, b1);",
+            "            }",
+            "            for (uint64_t r = 0; r < rows0; ++r) {",
+            f"                svst1_hor_za32(0, r, pn0, c + (i + r) * {ldc} + j);",
+            f"                svst1_hor_za32(1, r, pn1, c + (i + r) * {ldc} + j1);",
+            "            }",
+            "            for (uint64_t r = 0; r < rows1; ++r) {",
+            f"                svst1_hor_za32(2, r, pn0, c + (i + t + r) * {ldc} + j);",
+            f"                svst1_hor_za32(3, r, pn1, c + (i + t + r) * {ldc} + j1);",
+            "            }",
+            "        }",
+            "    }",
+            "}",
+            "",
+            f"int {self.symbol}({params}) {{",
+            "    // A row panel spans two streaming vectors of rows.",
+            "    const uint64_t panel = 2 * svcntsw();",
+            f"    const uint64_t padded_rows = ({m} + panel - 1) / panel * panel;",
+            f"    float* ap = malloc(padded_rows * {k} * sizeof(float));",
+            "    if (ap == NULL) {",
+            "        return 1;",
+            "    }",
+            f"    // Transpose A in steps of {kb} columns so one step of a panel stays in L1.",
+            "    for (uint64_t i0 = 0; i0 < padded_rows; i0 += panel) {",
+            f"        float* ap_panel = ap + i0 * {k};",
+            f"        for (uint64_t q0 = 0; q0 < {k}; q0 += {kb}) {{",
+            f"            const uint64_t q1 = q0 + {kb} < {k} ? q0 + {kb} : {k};",
+            "            for (uint64_t r = 0; r < panel; ++r) {",
+            "                const uint64_t i = i0 + r;",
+            f"                if (i < {m}) {{",
+            f"                    const float* a_row = {lhs.pointer()} + i * {lhs.leading_dim};",
+            "                    for (uint64_t q = q0; q < q1; ++q) {",
+            "                        ap_panel[q * panel + r] = a_row[q];",
+            "                    }",
+            "                } else {",
+            "                    for (uint64_t q = q0; q < q1; ++q) {",
+            "                        ap_panel[q * panel + r] = 0.0f;",
+            "                    }",
+            "                }",
+            "            }",
+            "        }",
+            "    }",
+            f"    {self._tiles_symbol}(ap, {rhs.pointer()}, {out.pointer()});",
+            "    free(ap);",
+            "    return 0;",
+            "}",
+        ]
+
+    def _link_flags(self) -> list[str]:
+        """Driver flags placed after the source: the target's, plus libm for ``fmaf``.
+
+        AArch64 compiles ``fmaf`` to an inline ``fmadd``, but a host without a
+        fused multiply-add instruction (x86 before FMA3) calls libm's ``fmaf``,
+        which a ``-Wl,-z,defs`` link would otherwise report as undefined. The
+        SME engine uses FMOPA and needs no libm.
+        """
+        flags = list(self._target.link_flags)
+        if self._engine == MATMUL_ENGINE_PORTABLE:
+            flags.append("-lm")
+        return flags
+
+    def build_config(self) -> dict[str, object]:
+        assert self._operands is not None  # set by emit()
+        lhs, rhs, out = self._operands
+        return {
+            "kernel": self._func.name,
+            "symbol": self.symbol,
+            "source": f"{self._func.name}.c",
+            "params": self._param_records(),
+            "operation": "matmul",
+            "engine": self._engine,
+            "matmul": {
+                "m": lhs.rows,
+                "n": rhs.cols,
+                "k": lhs.cols,
+                "lhs": lhs.record(),
+                "rhs": rhs.record(),
+                "out": out.record(),
+            },
+            "compiler": self._target.compiler,
+            "flags": self.compile_flags(),
+            "link_flags": self._link_flags(),
+            "streaming": False,
+            "return_indices": self._return_indices(),
+        }
 
 
 def _cpu_pass_context() -> _passes.PassContext:
@@ -1035,13 +1690,20 @@ def generate(program: _ir_core.Program, target: SVETargetConfig | None = None) -
                 "lower it with OptimizationStrategy.CPUSVE"
             )
         statements = list(func.body) if isinstance(func.body, _ir_core.SeqStmts) else [func.body]
-        is_row_sum = any(
-            isinstance(stmt, _ir_core.AssignStmt)
-            and isinstance(stmt.value, _ir_core.Call)
-            and stmt.value.op.name == _ROW_SUM_OP
+        op_names = {
+            stmt.value.op.name
             for stmt in statements
-        )
-        emitter = _RowSumEmitter(func, target) if is_row_sum else _KernelEmitter(func, target)
+            if isinstance(stmt, _ir_core.AssignStmt) and isinstance(stmt.value, _ir_core.Call)
+        }
+        # A matmul or a row_sum selects a dedicated emitter, which rejects any
+        # operator outside its pattern (including the other one).
+        emitter: _KernelEmitter
+        if _MATMUL_OP in op_names:
+            emitter = _MatmulEmitter(func, target)
+        elif _ROW_SUM_OP in op_names:
+            emitter = _RowSumEmitter(func, target)
+        else:
+            emitter = _KernelEmitter(func, target)
         files[f"{SVE_KERNEL_DIR}/{func.name}.c"] = emitter.emit()
         files[f"{SVE_KERNEL_DIR}/{func.name}.json"] = json.dumps(emitter.build_config(), indent=2) + "\n"
     return files

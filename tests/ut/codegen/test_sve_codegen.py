@@ -11,10 +11,13 @@
 
 import ctypes
 import json
+import os
 import platform
 import re
 import shutil
 import subprocess
+import threading
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -1100,6 +1103,39 @@ def test_cpu_runtime_rechecks_mutated_tensor_objects(tmp_path):
         compiled(a, b, c)
 
 
+def _negative_view(value: complex, shape: tuple[int, ...]) -> torch.Tensor:
+    """A float32 view whose memory holds imag(value) while its value is -imag(value).
+
+    conj().imag of a complex tensor is a negative view with stride 2, so it is
+    contiguous only when it has a single element, which is what these tests use.
+    """
+    view = torch.full(shape, value, dtype=torch.complex64).conj().imag
+    assert view.is_neg() and view.is_contiguous()
+    return view
+
+
+def test_cpu_runtime_rejects_negative_views(tmp_path):
+    compiled = ir.compile(
+        _vector_add(1),
+        strategy=ir.OptimizationStrategy.CPUSVE,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+    )
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    # Handing the kernel the raw memory of a negative view would flip the sign.
+    negative, negative_out = _negative_view(1 + 2j, (1,)), _negative_view(0j, (1,))
+    b, c = torch.randn(1), torch.zeros(1)
+    installed = compiled._native_dispatch
+    for dispatch in (installed, None):
+        compiled._native_dispatch = dispatch
+        with pytest.raises(ValueError, match="'a' is a negative view"):
+            compiled(negative, b, c)
+        with pytest.raises(ValueError, match="'c' is a negative view"):
+            compiled(b, b, negative_out)
+        compiled(negative.resolve_neg(), b, c)
+        assert torch.equal(c, b - 2)
+
+
 @pytest.mark.parametrize("entry_kind", ["incore", "orchestration"])
 def test_cpu_jit_compiles_and_executes(tmp_path, entry_kind):
     decorator = pl.jit.incore if entry_kind == "incore" else pl.jit
@@ -1375,6 +1411,18 @@ def test_cpu_tensor_subclass_uses_checked_fallback(tmp_path):
     b, c = torch.randn(17), torch.empty(17)
     assert compiled(a, b, c) is None
     assert torch.equal(c, a + b)
+
+
+def test_cpu_runtime_skips_native_extension_without_negative_view_check(tmp_path, monkeypatch):
+    # A module built before the negative-view check would hand such a view's
+    # raw memory to the kernel, so the checked Python path is used instead.
+    stale = SimpleNamespace(supports_row_matrices=True)
+    monkeypatch.setattr(cpu_program, "_native_cpu_runtime", lambda version: stale)
+    compiled = _compile_cpu(_vector_add(1), tmp_path)
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    assert compiled._native_dispatch is None
+    with pytest.raises(ValueError, match="negative view"):
+        compiled(_negative_view(1 + 2j, (1,)), torch.ones(1), torch.empty(1))
 
 
 def test_cpu_runtime_without_native_extension_remains_checked(tmp_path, monkeypatch):
@@ -1910,6 +1958,883 @@ def test_row_sum_prologue_supports_relu_and_scalars_but_rejects_other_forms():
 
     with pytest.raises(ValueError, match="does not support operator tile.mul after the row_sum"):
         sve_codegen.generate(_lower(OpAfterSum))
+
+
+# ----------------------------------------------------------------------- matmul
+
+
+def _matmul(m: int, k: int, n: int):
+    @pl.program
+    class Matmul:
+        @pl.function(type=pl.FunctionType.InCore)
+        def mm(
+            self,
+            a: pl.Tensor[[m, k], pl.FP32],
+            b: pl.Tensor[[k, n], pl.FP32],
+            c: pl.Out[pl.Tensor[[m, n], pl.FP32]],
+        ) -> pl.Tensor[[m, n], pl.FP32]:
+            product = pl.matmul(a, b)
+            c = pl.tensor.assemble(c, product, [0, 0])
+            return c
+
+    return Matmul
+
+
+def _windowed_matmul():
+    """C[4:17, 6:25] = A[3:16, 2:9] @ B[1:8, 5:24] with explicit tile code."""
+
+    @pl.program
+    class WindowedMatmul:
+        @pl.function(type=pl.FunctionType.InCore)
+        def window_mm(
+            self,
+            a: pl.Tensor[[20, 12], pl.FP32],
+            b: pl.Tensor[[9, 40], pl.FP32],
+            c: pl.Out[pl.Tensor[[30, 50], pl.FP32]],
+        ) -> pl.Tensor[[30, 50], pl.FP32]:
+            x = pl.load(a, [3, 2], [13, 7])
+            y = pl.load(b, [1, 5], [7, 19])
+            c = pl.store(pl.matmul(x, y), [4, 6], c)
+            return c
+
+    return WindowedMatmul
+
+
+def _fma_fp32(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """Return fmaf(a, b, c) element-wise for float32 arrays, correctly rounded.
+
+    The product of two float32 values is exact in float64. Their sum with c is
+    rounded to odd (Boldo and Melquiond): an inexact float64 sum moves to the
+    neighbour with an odd significand. With 53 >= 24 + 2 bits, rounding that
+    value to float32 gives the correctly rounded fused result, which plain
+    float64 rounding followed by float32 rounding would not always do.
+    """
+    product = a.astype(np.float64) * b.astype(np.float64)
+    addend = c.astype(np.float64)
+    total = product + addend
+    # TwoSum: the exact rounding error of product + addend.
+    addend_part = total - product
+    error = (product - (total - addend_part)) + (addend - addend_part)
+    even = (total.view(np.int64) & 1) == 0
+    toward = np.where(error > 0, np.inf, -np.inf)
+    total = np.where((error != 0) & even, np.nextafter(total, toward), total)
+    return total.astype(np.float32)
+
+
+def _matmul_reference(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """K-ordered fused multiply-add chain from +0.0, the tile.matmul contract."""
+    acc = np.zeros((a.shape[0], b.shape[1]), dtype=np.float32)
+    for q in range(a.shape[1]):
+        acc = _fma_fp32(a[:, q : q + 1], b[q : q + 1, :], acc)
+    return acc
+
+
+def test_matmul_reference_is_fused_and_k_ordered():
+    # (1 + 2^-12)^2 = 1 + 2^-11 + 2^-24 rounds to 1 + 2^-11 in float32. Added
+    # to -(1 + 2^-11) in K order, a fused step keeps 2^-24; rounding the
+    # product first, or adding in the other order, gives exactly zero.
+    a = np.array([[-(1 + 2.0**-11), 1 + 2.0**-12]], dtype=np.float32)
+    b = np.array([[1.0], [1 + 2.0**-12]], dtype=np.float32)
+    assert _matmul_reference(a, b)[0, 0] == 2.0**-24
+    assert _matmul_reference(a[:, ::-1].copy(), b[::-1].copy())[0, 0] == 0.0
+
+
+def test_matmul_sme_codegen_and_config():
+    target = sve_codegen.SVETargetConfig.sme()
+    files = sve_codegen.generate(_lower(_matmul(13, 7, 19)), target)
+    source = files["kernels/sve/mm.c"]
+    config = json.loads(files["kernels/sve/mm.json"])
+
+    assert "#include <arm_sme.h>" in source
+    assert '__arm_new("za") __arm_locally_streaming' in source
+    assert "int mm_kernel(const float* restrict a, const float* restrict b, float* restrict c) {" in source
+    # Four ZA tiles per 2T x 2T block, masked by row and column predicates.
+    for tile, rows, cols, lhs, rhs in [(0, 0, 0, 0, 0), (1, 0, 1, 0, 1), (2, 1, 0, 1, 0), (3, 1, 1, 1, 1)]:
+        assert f"svmopa_za32_f32_m({tile}, pm{rows}, pn{cols}, a{lhs}, b{rhs});" in source
+    assert "const uint64_t panel = 2 * svcntsw();" in source  # SVL is read at run time
+    assert "ap_panel[q * panel + r] = a_row[q];" in source
+    assert "mm_sme_tiles(ap, b, c);" in source
+    assert config["operation"] == "matmul"
+    assert config["engine"] == sve_codegen.MATMUL_ENGINE_SME
+    assert config["matmul"] == {
+        "m": 13,
+        "n": 19,
+        "k": 7,
+        "lhs": {"param": "a", "offset": [0, 0], "shape": [13, 7]},
+        "rhs": {"param": "b", "offset": [0, 0], "shape": [7, 19]},
+        "out": {"param": "c", "offset": [0, 0], "shape": [13, 19]},
+    }
+    assert config["flags"] == ["-O3", "-march=armv8.2-a+sme"]
+    assert config["link_flags"] == ["--rtlib=compiler-rt", "-Wl,-z,defs"]
+    assert "n" not in config and config["return_indices"] == [2]
+    assert [p["shape"] for p in config["params"]] == [[13, 7], [7, 19], [13, 19]]
+
+
+def test_matmul_portable_codegen_uses_explicit_fma():
+    files = sve_codegen.generate(_lower(_matmul(13, 7, 19)))
+    source = files["kernels/sve/mm.c"]
+    config = json.loads(files["kernels/sve/mm.json"])
+
+    assert config["engine"] == sve_codegen.MATMUL_ENGINE_PORTABLE
+    assert "c_row[j] = fmaf(a_iq, b_row[j], c_row[j]);" in source
+    assert "arm_sme" not in source and "malloc" not in source
+    # fmaf fixes the rounding, so no contraction flag is needed. A host without
+    # a fused multiply-add instruction calls libm's fmaf instead of inlining it.
+    assert config["flags"] == ["-O3", "-march=armv8.2-a+sve", "-msve-vector-bits=512"]
+    assert config["link_flags"] == ["-lm"]
+
+
+def test_matmul_windows_use_offsets_and_leading_dimensions():
+    sme = sve_codegen.generate(_lower(_windowed_matmul()), sve_codegen.SVETargetConfig.sme())
+    source = sme["kernels/sve/window_mm.c"]
+    # Window origins: A 3 * 12 + 2, B 1 * 40 + 5, C 4 * 50 + 6.
+    assert "const float* a_row = a + 38 + i * 12;" in source
+    assert "window_mm_sme_tiles(ap, b + 45, c + 206);" in source
+    assert "svld1_f32(pn0, b + q * 40 + j)" in source
+    assert "svst1_hor_za32(0, r, pn0, c + (i + r) * 50 + j);" in source
+    config = json.loads(sme["kernels/sve/window_mm.json"])
+    assert config["matmul"]["lhs"] == {"param": "a", "offset": [3, 2], "shape": [13, 7]}
+    assert config["matmul"]["out"] == {"param": "c", "offset": [4, 6], "shape": [13, 19]}
+    portable = sve_codegen.generate(_lower(_windowed_matmul()))["kernels/sve/window_mm.c"]
+    assert "float* c_row = c + 206 + i * 50;" in portable
+    assert "const float* b_row = b + 45 + q * 40;" in portable
+
+
+def test_matmul_parameter_names_avoid_kernel_identifiers():
+    @pl.program
+    class Clash:
+        @pl.function(type=pl.FunctionType.InCore)
+        def mm(
+            self,
+            ap: pl.Tensor[[4, 3], pl.FP32],
+            panel: pl.Tensor[[3, 5], pl.FP32],
+            mm_sme_tiles: pl.Out[pl.Tensor[[4, 5], pl.FP32]],
+        ) -> pl.Tensor[[4, 5], pl.FP32]:
+            mm_sme_tiles = pl.tensor.assemble(mm_sme_tiles, pl.matmul(ap, panel), [0, 0])
+            return mm_sme_tiles
+
+    source = sve_codegen.generate(_lower(Clash), sve_codegen.SVETargetConfig.sme())["kernels/sve/mm.c"]
+    assert "int mm_kernel(const float* restrict ap_1, const float* restrict panel_1, " in source
+    assert "float* restrict mm_sme_tiles_1) {" in source
+    assert "mm_sme_tiles(ap, panel_1, mm_sme_tiles_1);" in source
+
+
+def test_matmul_parameter_names_avoid_header_macros():
+    # <math.h> defines NAN and math_errhandling, and <stdlib.h> EXIT_SUCCESS, as
+    # macros; kept verbatim, they would expand inside the parameter list.
+    @pl.program
+    class Macros:
+        @pl.function(type=pl.FunctionType.InCore)
+        def mm(
+            self,
+            NAN: pl.Tensor[[4, 3], pl.FP32],
+            EXIT_SUCCESS: pl.Tensor[[3, 5], pl.FP32],
+            math_errhandling: pl.Out[pl.Tensor[[4, 5], pl.FP32]],
+        ) -> pl.Tensor[[4, 5], pl.FP32]:
+            math_errhandling = pl.tensor.assemble(math_errhandling, pl.matmul(NAN, EXIT_SUCCESS), [0, 0])
+            return math_errhandling
+
+    lowered = _lower(Macros)
+    expected = (
+        "(const float* restrict NAN_1, const float* restrict EXIT_SUCCESS_1, "
+        "float* restrict math_errhandling_1)"
+    )
+    for target in (sve_codegen.SVETargetConfig(), sve_codegen.SVETargetConfig.sme()):
+        assert f"int mm_kernel{expected} {{" in sve_codegen.generate(lowered, target)["kernels/sve/mm.c"]
+
+
+def _padded_k_matmul():
+    """A whose valid K (2) is narrower than its physical K (4) and B's valid K."""
+
+    @pl.program
+    class PaddedK:
+        @pl.function(type=pl.FunctionType.InCore)
+        def mm(
+            self,
+            a: pl.Tensor[[3, 4], pl.FP32],
+            b: pl.Tensor[[4, 5], pl.FP32],
+            c: pl.Out[pl.Tensor[[3, 5], pl.FP32]],
+        ) -> pl.Tensor[[3, 5], pl.FP32]:
+            x = pl.load(a, [0, 0], [3, 4], valid_shape=[3, 2])
+            y = pl.load(b, [0, 0], [4, 5])
+            c = pl.store(pl.matmul(x, y), [0, 0], c)
+            return c
+
+    return PaddedK
+
+
+def test_matmul_uses_left_valid_k_when_right_is_wider():
+    # tile.matmul sums over the left operand's valid K and only requires the
+    # right operand's valid K to cover it, so B's rows 2-3 must not contribute.
+    files = sve_codegen.generate(_lower(_padded_k_matmul()), sve_codegen.SVETargetConfig.sme())
+    config = json.loads(files["kernels/sve/mm.json"])
+    assert config["matmul"]["k"] == 2
+    assert config["matmul"]["rhs"] == {"param": "b", "offset": [0, 0], "shape": [2, 5]}
+
+
+def test_matmul_padded_k_executes_bit_exact(tmp_path):
+    compiled = _compile_cpu(_padded_k_matmul(), tmp_path)
+    generator = torch.Generator().manual_seed(11)
+    a, b = torch.randn(3, 4, generator=generator), torch.randn(4, 5, generator=generator)
+    c = torch.full((3, 5), float("nan"))
+    compiled(a, b, c)
+    expected = torch.from_numpy(_matmul_reference(a[:, :2].numpy(), b[:2].numpy()))
+    assert torch.equal(_bits(c), _bits(expected))
+
+
+def test_element_wise_kernels_reject_store_options_and_strided_views():
+    # The shared parameter and store checks guard the element-wise emitter too.
+    @pl.program
+    class ReluStore:
+        @pl.function(type=pl.FunctionType.InCore)
+        def copy(
+            self, a: pl.Tensor[[16], pl.FP32], c: pl.Out[pl.Tensor[[16], pl.FP32]]
+        ) -> pl.Tensor[[16], pl.FP32]:
+            x = pl.load(a, [0], [16])
+            c = pl.tile.store(x, [0], c, pre_relu=True)
+            return c
+
+    @pl.program
+    class StridedInput:
+        @pl.function(type=pl.FunctionType.InCore)
+        def copy(
+            self,
+            a: pl.Tensor[[16], pl.FP32, pl.TensorView(stride=[2], layout=pl.TensorLayout.ND)],
+            c: pl.Out[pl.Tensor[[16], pl.FP32]],
+        ) -> pl.Tensor[[16], pl.FP32]:
+            x = pl.load(a, [0], [16])
+            c = pl.store(x, [0], c)
+            return c
+
+    with pytest.raises(ValueError, match="tile.store option pre_relu=True"):
+        sve_codegen.generate(_lower(ReluStore))
+    with pytest.raises(ValueError, match="dense row-major tensors"):
+        sve_codegen.generate(_lower(StridedInput))
+
+
+def test_row_sum_rejects_store_options_and_accepts_unit_axis_strides():
+    @pl.program
+    class AtomicRowSum:
+        @pl.function(type=pl.FunctionType.InCore)
+        def row_sum(
+            self, a: pl.Tensor[[1, 16], pl.FP32], c: pl.Out[pl.Tensor[[1, 1], pl.FP32]]
+        ) -> pl.Tensor[[1, 1], pl.FP32]:
+            x = pl.load(a, [0, 0], [1, 16])
+            scratch = pl.create_tile([1, 16], pl.FP32)
+            c = pl.tile.store(pl.row_sum(x, scratch), [0, 0], c, atomic=pl.AtomicType.Add)
+            return c
+
+    # Row 0 of a [1, 16] tensor is elements 0..15 whatever the row stride is.
+    @pl.program
+    class PaddedRowStride:
+        @pl.function(type=pl.FunctionType.InCore)
+        def row_sum(
+            self,
+            a: pl.Tensor[[1, 16], pl.FP32, pl.TensorView(stride=[32, 1], layout=pl.TensorLayout.ND)],
+            c: pl.Out[pl.Tensor[[1, 1], pl.FP32]],
+        ) -> pl.Tensor[[1, 1], pl.FP32]:
+            x = pl.load(a, [0, 0], [1, 16])
+            scratch = pl.create_tile([1, 16], pl.FP32)
+            c = pl.store(pl.row_sum(x, scratch), [0, 0], c)
+            return c
+
+    # Accumulating into the output would need the old value, which the kernel never reads.
+    with pytest.raises(ValueError, match="tile.store option atomic=1"):
+        sve_codegen.generate(_lower(AtomicRowSum))
+    assert "kernels/sve/row_sum.c" in sve_codegen.generate(_lower(PaddedRowStride))
+
+
+class _ExplicitStoreKwargs(ir.IRMutator):
+    """Set the given kwargs on every tile.store, counting the stores rewritten."""
+
+    def __init__(self, kwargs: dict[str, object]):
+        super().__init__()
+        self.kwargs = kwargs
+        self.rewritten = 0
+
+    def visit_call(self, op: ir.Call) -> ir.Expr:
+        if op.op.name != ir.get_op("tile.store").name:
+            return super().visit_call(op)
+        self.rewritten += 1
+        return ir.Call(op.op, list(op.args), {**op.kwargs, **self.kwargs}, None, op.type, op.span)
+
+
+@pytest.mark.parametrize(
+    "make_program",
+    [lambda: _vector_add(16), lambda: _row_sum(16), lambda: _matmul(4, 3, 5)],
+    ids=["element_wise", "row_sum", "matmul"],
+)
+def test_store_accepts_explicit_neutral_options(make_program):
+    # The DSL store builder drops neutral kwargs, so they are injected into the
+    # IR the way another front end or a pass could spell them. A non-neutral
+    # value on the same path must still fail, which shows the kwargs reach the
+    # emitter.
+    lowered = _lower(make_program())
+    neutral = _ExplicitStoreKwargs(
+        {"atomic": pl.AtomicType.None_, "st_phase": pl.STPhase.Unspecified, "pre_relu": False}
+    )
+    sve_codegen.generate(neutral.visit_program(lowered))
+    assert neutral.rewritten == 1
+    accumulate = _ExplicitStoreKwargs({"atomic": pl.AtomicType.Add}).visit_program(lowered)
+    with pytest.raises(ValueError, match="tile.store option atomic=1"):
+        sve_codegen.generate(accumulate)
+
+
+def test_dense_layout_rejects_padded_matrix_rows():
+    # A padded row stride on a multi-row matrix moves row 1 to element 4.
+    @pl.program
+    class PaddedMatrixRows:
+        @pl.function(type=pl.FunctionType.InCore)
+        def mm(
+            self,
+            a: pl.Tensor[[2, 2], pl.FP32, pl.TensorView(stride=[4, 1], layout=pl.TensorLayout.ND)],
+            b: pl.Tensor[[2, 2], pl.FP32],
+            c: pl.Out[pl.Tensor[[2, 2], pl.FP32]],
+        ) -> pl.Tensor[[2, 2], pl.FP32]:
+            x = pl.load(a, [0, 0], [2, 2])
+            y = pl.load(b, [0, 0], [2, 2])
+            c = pl.store(pl.matmul(x, y), [0, 0], c)
+            return c
+
+    with pytest.raises(ValueError, match="dense row-major tensors"):
+        sve_codegen.generate(_lower(PaddedMatrixRows), sve_codegen.SVETargetConfig.sme())
+
+
+def test_matmul_clamped_load_uses_inferred_valid_rows(tmp_path):
+    # A [3, 2] window at row 1 of a 3-row input is clamped to rows 1-2, so the
+    # product has two valid rows; the third output row must stay untouched.
+    @pl.program
+    class ClampedLoad:
+        @pl.function(type=pl.FunctionType.InCore)
+        def mm(
+            self,
+            a: pl.Tensor[[3, 2], pl.FP32],
+            b: pl.Tensor[[2, 4], pl.FP32],
+            c: pl.Out[pl.Tensor[[3, 4], pl.FP32]],
+        ) -> pl.Tensor[[3, 4], pl.FP32]:
+            x = pl.load(a, [1, 0], [3, 2], clamp=True)
+            y = pl.load(b, [0, 0], [2, 4])
+            c = pl.store(pl.matmul(x, y), [0, 0], c)
+            return c
+
+    compiled = _compile_cpu(ClampedLoad, tmp_path)
+    generator = torch.Generator().manual_seed(5)
+    a, b = torch.randn(3, 2, generator=generator), torch.randn(2, 4, generator=generator)
+    c = torch.full((3, 4), -7.0)
+    compiled(a, b, c)
+    expected = torch.full((3, 4), -7.0)
+    expected[:2] = torch.from_numpy(_matmul_reference(a[1:].numpy(), b.numpy()))
+    assert torch.equal(_bits(c), _bits(expected))
+
+
+def _matmul_with(body: str):
+    """Build matmul variants that the CPU backend must reject."""
+    if body == "transposed":
+
+        @pl.program
+        class Transposed:
+            @pl.function(type=pl.FunctionType.InCore)
+            def mm(
+                self,
+                a: pl.Tensor[[7, 13], pl.FP32],
+                b: pl.Tensor[[7, 19], pl.FP32],
+                c: pl.Out[pl.Tensor[[13, 19], pl.FP32]],
+            ) -> pl.Tensor[[13, 19], pl.FP32]:
+                c = pl.tensor.assemble(c, pl.matmul(a, b, a_trans=True), [0, 0])
+                return c
+
+        return Transposed
+    if body == "inout":
+
+        @pl.program
+        class InOutOperand:
+            @pl.function(type=pl.FunctionType.InCore)
+            def mm(
+                self,
+                a: pl.InOut[pl.Tensor[[4, 3], pl.FP32]],
+                b: pl.Tensor[[3, 5], pl.FP32],
+                c: pl.Out[pl.Tensor[[4, 5], pl.FP32]],
+            ) -> pl.Tensor[[4, 5], pl.FP32]:
+                x = pl.load(a, [0, 0], [4, 3])
+                y = pl.load(b, [0, 0], [3, 5])
+                c = pl.store(pl.matmul(x, y), [0, 0], c)
+                return c
+
+        return InOutOperand
+    if body == "unused_load":
+
+        @pl.program
+        class UnusedLoad:
+            @pl.function(type=pl.FunctionType.InCore)
+            def mm(
+                self,
+                a: pl.Tensor[[4, 3], pl.FP32],
+                b: pl.Tensor[[3, 5], pl.FP32],
+                c: pl.Out[pl.Tensor[[4, 5], pl.FP32]],
+            ) -> pl.Tensor[[4, 5], pl.FP32]:
+                x = pl.load(a, [0, 0], [4, 3])
+                y = pl.load(b, [0, 0], [3, 5])
+                _z = pl.load(b, [0, 0], [3, 5])
+                c = pl.store(pl.matmul(x, y), [0, 0], c)
+                return c
+
+        return UnusedLoad
+    if body == "prologue":
+
+        @pl.program
+        class Prologue:
+            @pl.function(type=pl.FunctionType.InCore)
+            def mm(
+                self,
+                a: pl.Tensor[[4, 3], pl.FP32],
+                b: pl.Tensor[[3, 5], pl.FP32],
+                c: pl.Out[pl.Tensor[[4, 5], pl.FP32]],
+            ) -> pl.Tensor[[4, 5], pl.FP32]:
+                x = pl.load(a, [0, 0], [4, 3])
+                y = pl.load(b, [0, 0], [3, 5])
+                c = pl.store(pl.matmul(pl.relu(x), y), [0, 0], c)
+                return c
+
+        return Prologue
+    if body == "scalar":
+
+        @pl.program
+        class ScalarParam:
+            @pl.function(type=pl.FunctionType.InCore)
+            def mm(
+                self,
+                a: pl.Tensor[[4, 3], pl.FP32],
+                alpha: pl.Scalar[pl.FP32],
+                b: pl.Tensor[[3, 5], pl.FP32],
+                c: pl.Out[pl.Tensor[[4, 5], pl.FP32]],
+            ) -> pl.Tensor[[4, 5], pl.FP32]:
+                c = pl.tensor.assemble(c, pl.matmul(a, b), [0, 0])
+                return c
+
+        return ScalarParam
+    if body == "pre_relu":
+
+        @pl.program
+        class PreReluStore:
+            @pl.function(type=pl.FunctionType.InCore)
+            def mm(
+                self,
+                a: pl.Tensor[[2, 2], pl.FP32],
+                b: pl.Tensor[[2, 2], pl.FP32],
+                c: pl.Out[pl.Tensor[[2, 2], pl.FP32]],
+            ) -> pl.Tensor[[2, 2], pl.FP32]:
+                x = pl.load(a, [0, 0], [2, 2])
+                y = pl.load(b, [0, 0], [2, 2])
+                c = pl.tile.store(pl.matmul(x, y), [0, 0], c, pre_relu=True)
+                return c
+
+        return PreReluStore
+    if body == "atomic":
+
+        @pl.program
+        class AtomicStore:
+            @pl.function(type=pl.FunctionType.InCore)
+            def mm(
+                self,
+                a: pl.Tensor[[2, 2], pl.FP32],
+                b: pl.Tensor[[2, 2], pl.FP32],
+                c: pl.Out[pl.Tensor[[2, 2], pl.FP32]],
+            ) -> pl.Tensor[[2, 2], pl.FP32]:
+                x = pl.load(a, [0, 0], [2, 2])
+                y = pl.load(b, [0, 0], [2, 2])
+                c = pl.tile.store(pl.matmul(x, y), [0, 0], c, atomic=pl.AtomicType.Add)
+                return c
+
+        return AtomicStore
+    if body == "column_major":
+
+        @pl.program
+        class ColumnMajor:
+            @pl.function(type=pl.FunctionType.InCore)
+            def mm(
+                self,
+                a: pl.Tensor[[2, 2], pl.FP32, pl.TensorView(stride=[1, 2], layout=pl.TensorLayout.DN)],
+                b: pl.Tensor[[2, 2], pl.FP32],
+                c: pl.Out[pl.Tensor[[2, 2], pl.FP32]],
+            ) -> pl.Tensor[[2, 2], pl.FP32]:
+                x = pl.load(a, [0, 0], [2, 2])
+                y = pl.load(b, [0, 0], [2, 2])
+                c = pl.store(pl.matmul(x, y), [0, 0], c)
+                return c
+
+        return ColumnMajor
+    if body == "valid_view":
+
+        @pl.program
+        class PartlyValidParam:
+            @pl.function(type=pl.FunctionType.InCore)
+            def mm(
+                self,
+                a: pl.Tensor[[4, 2], pl.FP32, pl.TensorView(valid_shape=[2, 2], layout=pl.TensorLayout.ND)],
+                b: pl.Tensor[[2, 2], pl.FP32],
+                c: pl.Out[pl.Tensor[[4, 2], pl.FP32]],
+            ) -> pl.Tensor[[4, 2], pl.FP32]:
+                x = pl.load(a, [0, 0], [4, 2])
+                y = pl.load(b, [0, 0], [2, 2])
+                c = pl.store(pl.matmul(x, y), [0, 0], c)
+                return c
+
+        return PartlyValidParam
+    if body == "returns_input":
+
+        @pl.program
+        class ReturnsInput:
+            @pl.function(type=pl.FunctionType.InCore)
+            def mm(
+                self,
+                a: pl.Tensor[[2, 2], pl.FP32],
+                b: pl.Tensor[[2, 2], pl.FP32],
+                c: pl.Out[pl.Tensor[[2, 2], pl.FP32]],
+            ) -> pl.Tensor[[2, 2], pl.FP32]:
+                x = pl.load(a, [0, 0], [2, 2])
+                y = pl.load(b, [0, 0], [2, 2])
+                _stored = pl.store(pl.matmul(x, y), [0, 0], c)
+                return a
+
+        return ReturnsInput
+
+    @pl.program
+    class VectorParam:
+        @pl.function(type=pl.FunctionType.InCore)
+        def mm(
+            self,
+            a: pl.Tensor[[4, 3], pl.FP32],
+            b: pl.Tensor[[3, 5], pl.FP32],
+            bias: pl.Tensor[[5], pl.FP32],
+            c: pl.Out[pl.Tensor[[4, 5], pl.FP32]],
+        ) -> pl.Tensor[[4, 5], pl.FP32]:
+            c = pl.tensor.assemble(c, pl.matmul(a, b), [0, 0])
+            return c
+
+    return VectorParam
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("transposed", "transposed matmul operands"),
+        ("inout", "must be a read-only input"),
+        ("unused_load", "every tile a matmul kernel loads"),
+        ("prologue", "operator tile.relu is not supported here"),
+        ("scalar", "tensor parameters only"),
+        ("vector", "must be a static 2-D matrix"),
+        # A store option that changes or combines the written value would be lost.
+        ("pre_relu", "tile.store option pre_relu=True is not supported"),
+        ("atomic", "tile.store option atomic=1 is not supported"),
+        # The kernel indexes parameters as dense row-major arrays: a DN view
+        # [[1, 3], [2, 4]] stored as 1, 2, 3, 4 would be read as [[1, 2], [3, 4]],
+        # and a partly valid parameter would let rows 2-3 of 'a' into the product.
+        ("column_major", "dense row-major tensors"),
+        ("valid_view", "dense row-major tensors"),
+        # The two-input call returns the IR's return alias; 'a' would come back
+        # in place of the product.
+        ("returns_input", "must return exactly the tensor its tile.store writes"),
+    ],
+)
+def test_matmul_rejects_unsupported_forms(body, message):
+    with pytest.raises(ValueError, match=message):
+        sve_codegen.generate(_lower(_matmul_with(body)), sve_codegen.SVETargetConfig.sme())
+
+
+@pytest.mark.parametrize(
+    ("target", "message"),
+    [
+        (sve_codegen.SVETargetConfig(march="armv8.2-a+sme", streaming=True), "streaming mode internally"),
+        (sve_codegen.SVETargetConfig(loop_block_size=128), "blocking/prefetch"),
+        # Clang would fix the streaming vector length at 512 bits as well, while
+        # the entry packs A for whatever SVL the CPU reports.
+        (
+            sve_codegen.SVETargetConfig(march="armv8.2-a+sve+sme", vector_bits=512),
+            "vector-length-agnostic",
+        ),
+        # Link flags reach the same compiler invocation as the source.
+        (
+            sve_codegen.SVETargetConfig(
+                march="armv8.2-a+sme", vector_bits=None, link_flags=("-msve-vector-bits=512",)
+            ),
+            "vector-length-agnostic",
+        ),
+    ],
+)
+def test_matmul_rejects_element_wise_target_options(target, message):
+    with pytest.raises(ValueError, match=message):
+        sve_codegen.generate(_lower(_matmul(4, 3, 5)), target)
+
+
+def test_sme_target_preset_and_validation():
+    target = sve_codegen.SVETargetConfig.sme("/opt/bisheng/bin/clang")
+    assert target.compiler == "/opt/bisheng/bin/clang"
+    assert target.uses_sme and target.vector_bits is None
+    assert sve_codegen.SVETargetConfig(march="armv9-a+sme2").uses_sme
+    assert not sve_codegen.SVETargetConfig().uses_sme
+    # "=scalable" restates the vector-length-agnostic default.
+    scalable = sve_codegen.SVETargetConfig.sme()
+    scalable = replace(scalable, link_flags=(*scalable.link_flags, "-msve-vector-bits=scalable"))
+    config = json.loads(sve_codegen.generate(_lower(_matmul(4, 3, 5)), scalable)["kernels/sve/mm.json"])
+    assert config["engine"] == sve_codegen.MATMUL_ENGINE_SME
+
+
+@pytest.mark.parametrize(
+    "march,expected",
+    [
+        ("armv8.2-a+sme", True),
+        ("armv8.2-a+sme-f64f64", True),
+        ("armv8.2-a+sve", False),
+        ("armv8.2-a+sme+nosme", False),
+        ("armv8.2-a+nosme+sme", True),
+        ("armv8.2-a+sme2+nosme", False),
+        # +nosme2 drops SME2 only; the base SME that +sme2 implied stays.
+        ("armv8.2-a+sme2+nosme2", True),
+        # Streaming-SVE extensions imply SME2.
+        ("armv9-a+ssve-fp8fma", True),
+        ("armv9-a+ssve-fp8fma+nosme", False),
+    ],
+)
+def test_sme_modifiers_apply_left_to_right(march, expected):
+    assert sve_codegen.SVETargetConfig(march=march, vector_bits=None).uses_sme is expected
+
+
+@pytest.mark.parametrize("link_flags", [["--rtlib=compiler-rt"], "-lm", (1,)])
+def test_link_flags_require_a_tuple_of_strings(link_flags):
+    with pytest.raises(ValueError, match="link_flags must be a tuple"):
+        sve_codegen.SVETargetConfig(link_flags=link_flags)
+
+
+def _check_matmul_result(compiled, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Call compiled(a, b, c) and require the bits of the fused K-ordered reference."""
+    c = torch.full((a.shape[0], b.shape[1]), float("nan"))
+    assert compiled(a, b, c) is None
+    expected = torch.from_numpy(_matmul_reference(a.numpy(), b.numpy()))
+    assert torch.equal(_bits(c), _bits(expected))
+    return c
+
+
+@pytest.mark.parametrize(("m", "k", "n"), [(1, 1, 1), (13, 7, 19), (17, 33, 31), (33, 65, 47)])
+def test_matmul_portable_executes_bit_exact(tmp_path, m, k, n):
+    compiled = _compile_cpu(_matmul(m, k, n), tmp_path)
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    assert compiled._native_dispatch is None  # the native dispatcher has no matmul ABI
+    generator = torch.Generator().manual_seed(m * 1000 + k * 10 + n)
+    a = torch.randn(m, k, generator=generator)
+    b = torch.randn(k, n, generator=generator)
+    _check_matmul_result(compiled, a, b)
+    # Small integers are exact in any order, so Torch must agree too.
+    a_int = torch.randint(-4, 5, (m, k), generator=generator).float()
+    b_int = torch.randint(-4, 5, (k, n), generator=generator).float()
+    assert torch.equal(_check_matmul_result(compiled, a_int, b_int), a_int @ b_int)
+    assert torch.equal(compiled(a_int, b_int), a_int @ b_int)  # allocating call
+
+
+def test_matmul_portable_is_fused_in_k_order(tmp_path):
+    compiled = _compile_cpu(_matmul(1, 2, 1), tmp_path)
+    a = torch.tensor([[-(1 + 2.0**-11), 1 + 2.0**-12]])
+    b = torch.tensor([[1.0], [1 + 2.0**-12]])
+    product = compiled(a, b)
+    assert isinstance(product, torch.Tensor) and product.item() == 2.0**-24
+
+
+def test_matmul_portable_special_values(tmp_path):
+    compiled = _compile_cpu(_matmul(1, 1, 1), tmp_path)
+    # Subnormal products are kept, not flushed to zero.
+    _check_matmul_result(compiled, torch.tensor([[2.0**-130]]), torch.ones(1, 1))
+    c = torch.zeros(1, 1)
+    compiled(torch.tensor([[float("inf")]]), torch.zeros(1, 1), c)
+    assert torch.isnan(c).all()
+    # A NaN operand gives a NaN; its payload may differ between engines.
+    compiled(torch.tensor([[float("nan")]]), torch.ones(1, 1), c)
+    assert torch.isnan(c).all()
+
+
+def test_matmul_window_writes_only_its_output_rectangle(tmp_path):
+    compiled = _compile_cpu(_windowed_matmul(), tmp_path)
+    generator = torch.Generator().manual_seed(7)
+    a, b = torch.randn(20, 12, generator=generator), torch.randn(9, 40, generator=generator)
+    c = torch.full((30, 50), -7.0)
+    compiled(a, b, c)
+    expected = torch.full((30, 50), -7.0)
+    window = _matmul_reference(a[3:16, 2:9].numpy(), b[1:8, 5:24].numpy())
+    expected[4:17, 6:25] = torch.from_numpy(window)
+    assert torch.equal(_bits(c), _bits(expected))
+
+
+def test_matmul_runtime_checks_shapes_and_overlap(tmp_path):
+    compiled = _compile_cpu(_matmul(4, 4, 4), tmp_path)
+    a, b, c = torch.randn(4, 4), torch.randn(4, 4), torch.empty(4, 4)
+    compiled(a, a, c)  # inputs may alias each other
+    expected = torch.from_numpy(_matmul_reference(a.numpy(), a.numpy()))
+    assert torch.equal(_bits(c), _bits(expected))
+    with pytest.raises(ValueError, match="overlaps"):
+        compiled(a, b, a)
+    with pytest.raises(ValueError, match="overlaps"):
+        compiled(a, b, b)
+    with pytest.raises(ValueError, match="shape"):
+        compiled(a.t().contiguous()[:, :3], b, c)
+    with pytest.raises(ValueError, match="contiguous"):
+        compiled(a.t(), b, c)
+    # A contiguous negative view stores the negated values.
+    single = _compile_cpu(_matmul(1, 1, 1), tmp_path / "single")
+    with pytest.raises(ValueError, match="'a' is a negative view"):
+        single(_negative_view(1 + 2j, (1, 1)), torch.ones(1, 1), torch.empty(1, 1))
+
+
+def test_matmul_jit_uses_portable_engine(tmp_path):
+    @pl.jit.incore
+    def mm_jit(
+        a: pl.Tensor[[5, 3], pl.FP32],
+        b: pl.Tensor[[3, 4], pl.FP32],
+        c: pl.Out[pl.Tensor[[5, 4], pl.FP32]],
+    ) -> pl.Tensor[[5, 4], pl.FP32]:
+        x = pl.load(a, [0, 0], [5, 3])
+        y = pl.load(b, [0, 0], [3, 4])
+        c = pl.store(pl.matmul(x, y), [0, 0], c)
+        return c
+
+    a = torch.arange(15, dtype=torch.float32).reshape(5, 3)
+    b = torch.arange(12, dtype=torch.float32).reshape(3, 4) - 5
+    c = torch.empty(5, 4)
+    config = RunConfig(strategy=ir.OptimizationStrategy.CPUSVE, save_kernels_dir=str(tmp_path))
+    mm_jit(a, b, c, config=config)
+    assert torch.equal(c, a @ b)
+
+
+def test_cpu_runtime_checks_sme_capabilities(monkeypatch):
+    """SME targets check HWCAP2 and PR_SME_GET_VL on every call, never a fixed SVL."""
+    state = {"hwcap2": (1 << 23) | (1 << 29), "svl": 64}
+    queries: list[tuple[str, int]] = []
+
+    def getauxval(option):
+        queries.append(("auxv", option))
+        return state["hwcap2"] if option == 26 else 0
+
+    def prctl(option, *arguments):
+        queries.append(("prctl", option))
+        return state["svl"]
+
+    monkeypatch.setattr(cpu_program.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cpu_program.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(cpu_program, "_sve_libc", lambda: SimpleNamespace(getauxval=getauxval, prctl=prctl))
+    target = sve_codegen.SVETargetConfig.sme()
+    _check_execution_target(target)
+    assert queries == [("auxv", 26), ("prctl", 64)]  # no SVE query for a non-SVE march
+    state["svl"] = 16
+    _check_execution_target(target)  # any SVL is acceptable
+    state["svl"] = -1
+    with pytest.raises(RuntimeError, match="PR_SME_GET_VL"):
+        _check_execution_target(target)
+    state["svl"], state["hwcap2"] = 64, 1 << 23
+    with pytest.raises(RuntimeError, match="SME_F32F32=False"):
+        _check_execution_target(target)
+    with pytest.raises(ValueError, match="source-only"):
+        _check_execution_target(sve_codegen.SVETargetConfig(march="armv9-a+sme", vector_bits=None))
+
+
+def _sme_test_compiler() -> str | None:
+    """Return $PYPTO_TEST_SME_CC when this host can execute SME kernels.
+
+    SME execution needs an SME CPU and a Clang 18+ with compiler-rt, which
+    ordinary CI hosts lack; set PYPTO_TEST_SME_CC to that Clang on such a host.
+    """
+    compiler = os.environ.get("PYPTO_TEST_SME_CC")
+    if not compiler or platform.system() != "Linux" or platform.machine() != "aarch64":
+        return None
+    libc = ctypes.CDLL(None)
+    libc.getauxval.argtypes = [ctypes.c_ulong]
+    libc.getauxval.restype = ctypes.c_ulong
+    return compiler if libc.getauxval(26) & (1 << 23) else None
+
+
+def _run_with_svl(svl_bytes: int, function) -> None:
+    """Run function in a new thread whose streaming vector length is svl_bytes.
+
+    PR_SME_SET_VL changes only the calling thread, so the test thread's SVL is
+    left alone. Raises pytest.skip when the CPU does not offer that length.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    libc.prctl.restype = ctypes.c_int
+    errors: list[BaseException] = []
+    skips: list[str] = []
+
+    def body() -> None:
+        try:
+            granted = libc.prctl(63, svl_bytes, 0, 0, 0)  # PR_SME_SET_VL
+            if granted < 0 or granted & 0xFFFF != svl_bytes:
+                skips.append(f"SVL {svl_bytes * 8} is not available (prctl returned {granted})")
+                return
+            function()
+        except BaseException as error:  # re-raised in the test thread below
+            errors.append(error)
+
+    worker = threading.Thread(target=body)
+    worker.start()
+    worker.join()
+    if errors:
+        raise errors[0]
+    if skips:
+        pytest.skip(skips[0])
+
+
+@pytest.mark.skipif(_sme_test_compiler() is None, reason="needs an SME host and PYPTO_TEST_SME_CC")
+@pytest.mark.parametrize("svl_bits", [128, 256, 512])
+def test_matmul_sme_executes_bit_exact_at_each_svl(tmp_path, svl_bits):
+    """Tails at T - 1, T and T + 1 rows and columns for T = SVL / 32, plus multi-block shapes."""
+    compiler = _sme_test_compiler()
+    assert compiler is not None
+    target = sve_codegen.SVETargetConfig.sme(compiler)
+    shapes = [(1, 1, 1), (13, 7, 19), (15, 3, 17), (16, 16, 16), (17, 9, 31), (31, 5, 33), (33, 65, 47)]
+    programs = [_compile_cpu(_matmul(*shape), tmp_path / f"mm{i}", target) for i, shape in enumerate(shapes)]
+    window = _compile_cpu(_windowed_matmul(), tmp_path / "window", target)
+    fused = _compile_cpu(_matmul(1, 2, 1), tmp_path / "fused", target)
+
+    def check() -> None:
+        for (m, k, n), compiled in zip(shapes, programs):
+            assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+            assert compiled._config["engine"] == sve_codegen.MATMUL_ENGINE_SME
+            generator = torch.Generator().manual_seed(m * 1000 + k * 10 + n)
+            a, b = torch.randn(m, k, generator=generator), torch.randn(k, n, generator=generator)
+            for _ in range(2):  # a second call starts from fresh ZA state
+                _check_matmul_result(compiled, a, b)
+        a, b = torch.randn(20, 12), torch.randn(9, 40)
+        c = torch.full((30, 50), -7.0)
+        window(a, b, c)
+        expected = torch.full((30, 50), -7.0)
+        window_ref = _matmul_reference(a[3:16, 2:9].numpy(), b[1:8, 5:24].numpy())
+        expected[4:17, 6:25] = torch.from_numpy(window_ref)
+        assert torch.equal(_bits(c), _bits(expected))
+        # FMOPA fuses each step in K order, like the portable fmaf chain.
+        lhs = torch.tensor([[-(1 + 2.0**-11), 1 + 2.0**-12]])
+        product = fused(lhs, torch.tensor([[1.0], [1 + 2.0**-12]]))
+        assert isinstance(product, torch.Tensor) and product.item() == 2.0**-24
+        # Subnormal products are kept, not flushed to zero.
+        _check_matmul_result(programs[0], torch.tensor([[2.0**-130]]), torch.ones(1, 1))
+        # FMOPA writes the default NaN whatever the input NaN's payload and sign
+        # (the portable fmaf loop may keep them; see the docs). Linux starts
+        # threads with FPCR.AH=0, under which the default NaN is positive.
+        payload_nan = torch.tensor([[-0x3FEDCC]], dtype=torch.int32).view(torch.float32)  # 0xffc01234
+        c = torch.zeros(1, 1)
+        programs[0](payload_nan, torch.ones(1, 1), c)
+        assert _bits(c).item() == 0x7FC00000
+
+    _run_with_svl(svl_bits // 8, check)
+
+
+@pytest.mark.skipif(_sme_test_compiler() is None, reason="needs an SME host and PYPTO_TEST_SME_CC")
+def test_sme_target_element_wise_kernel_uses_checked_dispatch(tmp_path):
+    # The optional native dispatcher checks SVE only, so it would demand SVE of
+    # an SME target and skip the SME checks; such kernels stay on Python dispatch.
+    compiler = _sme_test_compiler()
+    assert compiler is not None
+    compiled = _compile_cpu(_vector_add(32), tmp_path, sve_codegen.SVETargetConfig.sme(compiler))
+    assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+    assert compiled._native_dispatch is None
+    a, b, c = torch.randn(32), torch.randn(32), torch.empty(32)
+    compiled(a, b, c)
+    assert torch.equal(c, a + b)
 
 
 if __name__ == "__main__":

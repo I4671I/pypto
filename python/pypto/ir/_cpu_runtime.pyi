@@ -13,6 +13,7 @@ from typing import Any
 
 torch_version: str
 supports_row_matrices: bool
+rejects_negative_views: bool
 
 class NativeCPUProgram:
     def __init__(

@@ -2,7 +2,8 @@
 
 `pypto.ir.sve_codegen` 把早期 Tile IR lower 成面向带 SVE（可伸缩向量扩展，Scalable Vector
 Extension）的 Arm CPU（如鲲鹏 920F）的 C 内核。PyPTO 输出普通的逐元素或单行归约 C 循环和目标编译参数，
-由 C 编译器的循环向量化器把循环翻译成 SVE 指令。
+由 C 编译器的循环向量化器把循环翻译成 SVE 指令。单个 FP32 矩阵乘法在 SME 目标上使用 SME 外积指令，
+在其他目标上使用可移植的 FMA 循环（见[矩阵乘法](#矩阵乘法)）。
 
 ## 流水线
 
@@ -64,11 +65,11 @@ CPU 后端接受 InCore 函数，以及不含层级作用域和依赖内核的�
 正确性。`cpu_target=SVETargetConfig(...)` 用于选择显式 SVE 目标。只生成交叉编译源文件时仍使用
 `compile_to_files`；生成可执行调用对象时要求本机支持相应目标。
 
-调用对象接受连续的 CPU `torch.float32` 向量，以及下方 RowSum 章节中的单行矩阵。`pl.Scalar[pl.FP32]`
+调用对象接受连续的 CPU `torch.float32` 向量、下方 RowSum 章节中的单行矩阵，以及矩阵乘法内核的 2-D 矩阵。`pl.Scalar[pl.FP32]`
 参数每次调用时接受 Python `float` 或 `int`（不接受 `bool`），并像 Tile 算子转换标量那样舍入为
 float32；同一个已编译内核可服务任意取值。含标量参数的内核始终走带检查的 Python 调用路径。传入全部参数时原地写入输出并返回 `None`；
 省略全部 `Out` 参数时自动分配这些参数，并按 IR 返回值的顺序返回张量。可写张量不能与其他参数
-重叠。Autograd 张量及形状、设备、类型不符的参数会在进入原生代码前报错。
+重叠。Autograd 张量、负视图张量（如 `complex.conj().imag`）及形状、设备、类型不符的参数会在进入原生代码前报错。
 
 直接调用 JIT 时使用 `RunConfig(strategy=ir.OptimizationStrategy.CPUSVE)`：
 
@@ -101,7 +102,8 @@ CPU JIT 使用共享的专门化键复用进程内编译对象，键包含源码
 每次仍检查张量属性及当前存储地址，包括同一对象被调整形状或重新绑定存储的情况。
 `build.json` 保存编译命令和输出。
 显式 SVE 执行会在每次调用前检查 Linux HWCAP 和当前线程的 VL。系统库句柄和函数绑定按需初始化，
-并在进程内复用；CPU 能力查询结果和线程向量长度不会被缓存。流式 SME 执行尚未实现。
+并在进程内复用；CPU 能力查询结果和线程向量长度不会被缓存。SME 矩阵乘法目标以同样方式检查 SME 支持。
+以 `streaming=True` 编译的逐元素内核仍只生成源码、不执行。
 CPU 路径拒绝 NPU 平台、分布式执行、编译性能分析及 PTOAS 转换记录选项。
 
 ### 可选原生 CPU 调用层
@@ -118,7 +120,8 @@ python -m pip install --no-build-isolation -e . \
 
 当前 Torch 头文件要求可选模块使用支持 C++20 的编译器；编译器主体仍使用 C++17。
 更换 Torch 安装包后需要重建该模块；模块缺失或版本不匹配时使用带检查的 Python 路径。
-仅含张量参数、共 1–8 个参数的完整调用使用原生调用。自定义张量子类、自动分配输出及更多参数的调用保留 Python 路径。
+仅含张量参数、共 1–8 个参数的完整调用使用原生调用。矩阵乘法内核和为 SME 目标编译的内核保留 Python
+路径：该调用层只支持带长度 `n` 的接口，其目标检查也只覆盖 SVE。自定义张量子类、自动分配输出及更多参数的调用保留 Python 路径。
 每次调用都会重新检查张量属性、当前存储地址及可写内存重叠；显式 SVE 目标还会实时检查 HWCAP 和
 线程 VL，不缓存输入地址或能力查询结果。调用层持有生成动态库的引用，并在内核执行期间释放 GIL；
 执行期间不得并发调整张量形状或重新绑定存储。
@@ -269,15 +272,17 @@ CPU 和工作集大小；应分别测量生成内核与完整调用的性能。
 | `prefetch_distance` | `0` | 只读窗口的预取距离，单位为 FP32 元素；需为非负 int64，且启用分块 |
 | `row_sum_accumulators` | `64` | 独立累加链数量，接受 1–256 中的二次幂；1 按输入顺序累加 |
 | `row_sum_acc_dtype` | `"float64"` | RowSum 内部累加精度，也接受 `"float32"`；张量仍为 FP32 |
+| `link_flags` | `()` | 运行时链接动态库时放在源文件之后的额外编译器参数，类型为元组 |
 
 `SVETargetConfig.native()` 设置 `compiler="cc"`、`march="native"` 和 `vector_bits=None`，
-用于在同一主机上编译并执行。
+用于在同一主机上编译并执行。`SVETargetConfig.sme(compiler)` 选择 SME 矩阵乘法内核，见[矩阵乘法](#矩阵乘法)。
 
 用固定 `vector_bits` 编译的程序，只有在执行线程的向量长度恰好等于该值时才正确。Linux 的
 `prctl(PR_SVE_SET_VL)` 可以按线程调低向量长度，用于 128/256 位实验。
 
-`streaming=True` 是为后续 SME 矩阵内核预留的接口。内核会带上 `__arm_streaming` 属性，编译器在其前后
-插入 `smstart`/`smstop`。逐元素内核使用非流式模式。
+`streaming=True` 给逐元素内核加上 `__arm_streaming` 属性，调用方必须先进入流式模式。`ctypes`
+调用方做不到这一点，所以 CPU 运行时不执行这类内核。SME 矩阵乘法内核保留普通的非流式入口，并拒绝
+`streaming=True`。
 
 ## 编译配置
 
@@ -287,13 +292,15 @@ CPU 和工作集大小；应分别测量生成内核与完整调用的性能。
 | -- | ---- |
 | `kernel` / `symbol` / `source` | IR 函数名、C 符号（`<func>_kernel`）、源文件 |
 | `params` | 按调用顺序列出每个参数的名称、方向、dtype、形状和 `kind`（`"tensor"`，或形状为 `[]` 的 `"scalar"`） |
-| `n` | Tile 长度，即末尾 `int64_t n` 参数应传入的值 |
+| `n` | Tile 长度，即末尾 `int64_t n` 参数应传入的值（矩阵乘法没有此键，其入口只接收张量指针） |
 | `compiler` / `flags` | 编译器和参数：即 `SVETargetConfig` 的参数，加减运算或 RowSum 累加使用乘积或商时另加 `-ffp-contract=off` |
+| `link_flags` | `SVETargetConfig.link_flags`，追加在链接命令末尾；通用矩阵乘法内核另加 `-lm` 以链接 `fmaf` |
 | `streaming` | 内核是否为 `__arm_streaming` |
 | `loop_block_size` / `restrict_writes` | 可选循环分块长度与可写指针的别名约定 |
 | `prefetch_distance` | 可选的输入预取距离，单位为 FP32 元素，受窗口边界保护 |
 | `return_indices` | IR 返回值对应的参数下标，按返回顺序排列 |
-| `operation` / `row_sum_accumulators` / `row_sum_acc_dtype` | 仅 RowSum 提供的归约标记、实际累加链数量与内部精度 |
+| `operation` / `row_sum_accumulators` / `row_sum_acc_dtype` | `"row_sum"` 标记、实际累加链数量与内部精度 |
+| `operation` / `engine` / `matmul` | `"matmul"` 标记、`"sme"` 或 `"portable"`，以及 `m`/`n`/`k` 和 `lhs`、`rhs`、`out` 三个窗口所在的参数、偏移与形状 |
 
 ## 单行 RowSum
 
@@ -346,13 +353,109 @@ compiled(a, c)
 assert c.item() == 153
 ```
 
+## 矩阵乘法
+
+CPU 后端支持对两个已加载窗口做一次 FP32 `tile.matmul`。函数体必须是 `pl.matmul(a, b)` lower 后的形式，
+或等价的显式 Tile 代码：对两个只读 2-D 参数各做一次 `tile.load`，对这两个 Tile 做一次 `tile.matmul`，
+把乘积用一次 `tile.store` 写入可写参数，并返回写入后的张量。每个张量参数都必须是稠密的行主序数组：
+带 DN 布局、在长度大于 1 的维度上跨度不是行主序，或 `valid_shape` 小于形状的 `TensorView` 会被拒绝。
+store 必须是普通覆盖写，因此 `pre_relu=True`、`pre_quant`、`atomic=pl.AtomicType.Add` 同样会被拒绝；
+显式写出默认值 `atomic=None_`、`st_phase=Unspecified`、`pre_relu=False` 则可以通过。
+
+```python
+@pl.jit.incore
+def matmul_cpu(
+    a: pl.Tensor[[13, 7], pl.FP32], b: pl.Tensor[[7, 19], pl.FP32],
+    c: pl.Out[pl.Tensor[[13, 19], pl.FP32]],
+) -> pl.Tensor[[13, 19], pl.FP32]:
+    x = pl.load(a, [0, 0], [13, 7])
+    y = pl.load(b, [0, 0], [7, 19])
+    c = pl.store(pl.matmul(x, y), [0, 0], c)
+    return c
+```
+
+`ConvertTensorToTileOps` 会把 `pl.matmul` 的操作数补齐到昇腾的分块尺寸（`13x7` 的操作数变成
+`valid_shape=[13, 7]` 的 `16x7` Tile）。CPU 内核只读取、计算并写回有效矩形。乘积沿左操作数的有效 K
+求和；右操作数的有效 K 可以更宽（`tile.matmul` 允许这样），只读取其前 K 行。load 与 store 可以从任意
+静态偏移开始：内核按窗口起点和所在参数的行跨度寻址，输出张量的其余部分保持不变。
+
+**数值语义。** 每个输出元素是按 K 顺序的融合乘加链：从 `acc = +0.0` 开始，对 `q = 0 .. K-1` 依次计算
+`acc = fmaf(a[i][q], b[q][j], acc)`。两种引擎都严格按此计算，因此结果逐位相同，且不受 `-ffp-contract`
+影响。唯一的例外是 NaN 结果：两种引擎都得到 NaN，但 `FMOPA` 写出默认 NaN，而 `fmaf`（Linux 默认
+`FPCR.DN=0`）保留输入 NaN 的载荷和符号。在 Linux 默认的 `FPCR.AH=0` 下默认 NaN 为 `0x7fc00000`；
+支持 `FEAT_AFP` 的核在 `FPCR.AH=1` 下会把它的符号位置 1。在实测的 LSKP SME 核上，非规格数、带符号零、
+溢出和无效运算的结果逐位一致。Torch 的 CPU 矩阵乘法累加顺序不同，与 Torch 比较时应使用误差界，
+与 FMA 链比较时可以逐位比对。
+
+| 引擎 | 选用条件 | 内核 |
+| ---- | -------- | ---- |
+| `sme` | `march` 启用 SME，例如 `SVETargetConfig.sme()` | 用 `FMOPA` 外积在四个 FP32 ZA tile 中累加 |
+| `portable` | 其他目标（`native`、`armv8.2-a+sve`） | 逐行调用 `fmaf` 的循环，由 C 编译器沿 N 向量化 |
+
+SME 内核每轮计算一个 `2T x 2T` 的输出块，`T = SVL / 32`。每个 K 步加载两个 A 向量和两个 B 向量，
+向 `za0`–`za3` 发出四条 `FMOPA`，每条外积对应一次加载。行、列谓词屏蔽超出 `M`、`N` 的部分，
+因此任意正形状都使用同一个循环。`FMOPA` 需要 A 的列向量，而行主序的 A 中列元素有跨度，所以非流式入口
+先把 A 转置成按 K 排列、每块 `2T` 行的面板（超出 `M` 的行填零），存入每次调用分配的工作区。
+工作区大小取决于运行时的 SVL，入口用 `svcntsw()` 读取；同一份产物适用于任意 SVL。FMOPA 例程带有
+`__arm_locally_streaming __arm_new("za")`：它保持普通 C 调用约定，由编译器在函数体前后切换流式模式并启用 ZA。
+
+```c
+__arm_new("za") __arm_locally_streaming
+static __attribute__((noinline)) void mm_sme_tiles(const float* ap, const float* b, float* c) {
+    ...
+            for (uint64_t q = 0; q < 7; ++q) {
+                const svfloat32_t a0 = svld1_f32(all, a_panel + q * panel);
+                const svfloat32_t a1 = svld1_f32(all, a_panel + q * panel + t);
+                const svfloat32_t b0 = svld1_f32(pn0, b + q * 19 + j);
+                const svfloat32_t b1 = svld1_f32(pn1, b + q * 19 + j1);
+                svmopa_za32_f32_m(0, pm0, pn0, a0, b0);
+                svmopa_za32_f32_m(1, pm0, pn1, a0, b1);
+                svmopa_za32_f32_m(2, pm1, pn0, a1, b0);
+                svmopa_za32_f32_m(3, pm1, pn1, a1, b1);
+            }
+    ...
+}
+
+int mm_kernel(const float* restrict a, const float* restrict b, float* restrict c) {
+    const uint64_t panel = 2 * svcntsw();
+    ...  // allocate and pack A, call mm_sme_tiles, free
+}
+```
+
+C 入口成功时返回 0，无法分配工作区时返回 1，此时 CPU 调用对象抛出 `MemoryError`。两个输入可以互为别名，
+但输出不得与任一输入重叠。矩阵乘法始终使用带检查的 Python 调用路径，因为可选原生调用层只支持带长度 `n` 的接口。
+
+用 `ir.compile` 和 SME 目标编译 SME 内核。需要 Clang 18 或更新版本并带 `compiler-rt`，例如鲲鹏上的毕昇
+Clang 19：
+
+```python
+target = sve_codegen.SVETargetConfig.sme("/path/to/bisheng/bin/clang")
+compiled = ir.compile(program, strategy=ir.OptimizationStrategy.CPUSVE, cpu_target=target)
+compiled(a, b, c)
+```
+
+`SVETargetConfig.sme()` 设置 `march="armv8.2-a+sme"`、`vector_bits=None` 和
+`link_flags=("--rtlib=compiler-rt", "-Wl,-z,defs")`。非流式代码保持基线指令集，入口不需要非流式 SVE。
+SME 矩阵乘法拒绝固定的 `vector_bits`：Clang 也会把 `-msve-vector-bits` 用于流式代码，FMOPA 循环会假定
+这一 SVL，而入口按 CPU 报告的 SVL 打包 A。
+编译器会调用 SME ABI 支持函数 `__arm_tpidr2_save` 和 `__arm_get_current_vg`，GCC 14 之前的 libgcc
+不提供它们；`-z defs` 让缺失的函数在构建时报错，并附带提示。每次调用前，运行时要求 Linux 报告
+`HWCAP2_SME` 和 `HWCAP2_SME_F32F32`，且调用线程的 `prctl(PR_SME_GET_VL)` 成功；不限定 SVL 取值。
+`@pl.jit` 的 CPU 编译使用本机目标，因此走可移植引擎。
+
+暂不支持：转置操作数（`a_trans`/`b_trans`，lower 为 `tile.transpose_view`）、`tile.matmul_acc`、批量矩阵乘法、
+矩阵乘法前后的逐元素算子、标量或非 2-D 参数，以及非 FP32 数据。矩阵乘法内核拒绝逐元素路径的
+`loop_block_size`/`prefetch_distance` 选项和 `streaming=True`。
+
 ## 当前限制
 
 遇到不支持的 IR 时抛出 `ValueError`，错误信息包含函数名和具体结构：
 
-- FP32 以外的 dtype、动态形状，以及上述向量/RowSum 路径以外的形状
-- 部分有效的 Tile（`valid_shape != shape`）以及超出张量范围的窗口
-- load/store、ReLU、上述四个二元算子和四个 Tile-标量算子以及上述 RowSum 模式以外的算子
+- FP32 以外的 dtype、动态形状，以及上述向量、RowSum 和矩阵乘法路径以外的形状
+- 逐元素与 RowSum 路径中部分有效的 Tile（`valid_shape != shape`；矩阵乘法接受补齐的 load），以及超出张量范围的窗口
+- 带非默认 `TensorView`（DN 布局、长度大于 1 的维度上非行主序的跨度，或更小的 `valid_shape`）的张量参数，
+  以及除显式默认值 `atomic=None_`、`st_phase=Unspecified`、`pre_relu=False` 之外的 `tile.store` 选项
+- load/store、ReLU、上述四个二元算子和四个 Tile-标量算子以及上述 RowSum 和矩阵乘法模式以外的算子
 - 控制流（`for`/`if`）、非 FP32 或非输入的标量参数、计算得到的标量表达式、非 InCore 函数
 - 同一函数中，从此前已被 store 写过的张量再次 load
 - 向同一输出写入偏移不同且相互重叠的两个窗口，因为融合后的循环会打乱它们的先后顺序
@@ -363,3 +466,7 @@ assert c.item() == 153
 主机 C 编译器编译内核，并在 512 位向量附近的长度（1、15、16、17、1000）上与 `numpy` float32 结果逐位
 比对。平方差、带运行时标量的 AXPY、常量标量和点积同样在主机上执行；其中一个 AXPY 元素在 FMA 收缩下
 结果会不同，用于确认 `-ffp-contract=off` 确实生效。SVE 指令选择和性能需要在目标 CPU 上验证。
+
+矩阵乘法测试检查生成的 SME 和可移植源码、窗口偏移、被拒绝的写法以及 SME 能力检查。可移植内核在主机上运行，
+必须与 FP32 FMA 链逐位一致；这些比特由模拟参考（FP64 精确乘积加向奇数舍入的求和）给出。在 SME 主机上把
+`PYPTO_TEST_SME_CC` 设为支持 SME 的 Clang 后，还会在 CPU 提供的 128、256、512 位 SVL 下运行 SME 内核。
