@@ -10,14 +10,17 @@
 """Unit tests for the Kunpeng SVE C code generator (pypto.ir.sve_codegen)."""
 
 import ctypes
+import functools
 import json
 import os
 import platform
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -947,6 +950,100 @@ def test_rejects_overlapping_stores_to_one_output():
     """
     with pytest.raises(ValueError, match="overlap"):
         sve_codegen.generate(_lower(_two_stores(8)))
+
+
+def _shifted_in_place(load_offset: int, store_offset: int, length: int = 3):
+    """c[store_offset : store_offset + 2] = 2 * c[load_offset : load_offset + 2] on one InOut tensor."""
+
+    @pl.program
+    class ShiftedInPlace:
+        @pl.function(type=pl.FunctionType.InCore)
+        def shifted(self, c: pl.InOut[pl.Tensor[[length], pl.FP32]]) -> pl.Tensor[[length], pl.FP32]:
+            x = pl.load(c, [load_offset], [2])
+            c = pl.store(pl.add(x, x), [store_offset], c)
+            return c
+
+    return ShiftedInPlace
+
+
+def test_rejects_store_ahead_of_a_loaded_window_of_the_same_tensor():
+    """A store one element ahead of the load would read its own writes.
+
+    Tile semantics load c[0:2] before storing, so [1, 3, 5] becomes [1, 2, 6].
+    The fused loop 'c[i + 1] = c_in + c_in' with 'c_in = c[i]' reads, in
+    iteration 1, the c[1] that iteration 0 just wrote and gives [1, 2, 4], so
+    codegen must refuse. (Before the check, the kernel was emitted and passed
+    the runtime overlap check, which only compares different arguments.)
+    """
+    with pytest.raises(ValueError, match="starts 1 element"):
+        sve_codegen.generate(_lower(_shifted_in_place(0, 1)))
+
+
+@pytest.mark.parametrize(
+    ("length", "load_offset", "store_offset", "expected"),
+    [
+        (3, 0, 0, [2.0, 6.0, 5.0]),  # same window: each element is read, then written
+        (3, 1, 0, [6.0, 10.0, 5.0]),  # store behind the load: iteration i writes c[i] after reading it
+        # A store exactly one window (2 elements) ahead writes only elements that
+        # no iteration loads, so the rule's boundary is accepted.
+        (4, 0, 2, [1.0, 3.0, 2.0, 6.0]),
+    ],
+)
+def test_in_place_store_at_or_behind_the_load_matches_tile_semantics(
+    tmp_path, length, load_offset, store_offset, expected
+):
+    program = _shifted_in_place(load_offset, store_offset, length)
+    source = sve_codegen.generate(_lower(program))["kernels/sve/shifted.c"]
+    element = f"c[i + {load_offset}]" if load_offset else "c[i]"
+    assert f"        const float c_in = {element};\n" in source
+    compiled = _compile_cpu(program, tmp_path)
+    c = torch.tensor([1.0, 3.0, 5.0, 7.0][:length])
+    compiled(c)
+    assert c.tolist() == expected
+
+
+@pytest.mark.parametrize("block_size", [0, 128])
+def test_writable_load_keeps_its_value_after_a_store_to_the_same_element(tmp_path, block_size):
+    """Later uses of a tile see the loaded value, not what a store wrote since.
+
+    'x' is loaded from c before c is updated in place. Inlining it as 'c[i]'
+    would make the second store read the element the first store just wrote
+    (d = (c + a) * 2); tile semantics give d = 2 * c. The input 'a' is never
+    written, so its load stays inline.
+    """
+
+    @pl.program
+    class UpdateAndScale:
+        @pl.function(type=pl.FunctionType.InCore)
+        def update_and_scale(
+            self,
+            a: pl.Tensor[[129], pl.FP32],
+            c: pl.InOut[pl.Tensor[[129], pl.FP32]],
+            d: pl.Out[pl.Tensor[[129], pl.FP32]],
+        ) -> tuple[pl.Tensor[[129], pl.FP32], pl.Tensor[[129], pl.FP32]]:
+            y = pl.load(a, [0], [129])
+            x = pl.load(c, [0], [129])
+            c = pl.store(pl.add(x, y), [0], c)
+            d = pl.store(pl.mul(x, 2.0), [0], d)
+            return c, d
+
+    target = sve_codegen.SVETargetConfig(
+        compiler="cc",
+        march="native",
+        vector_bits=None,
+        loop_block_size=block_size,
+        restrict_writes=bool(block_size),
+    )
+    source = sve_codegen.generate(_lower(UpdateAndScale), target)["kernels/sve/update_and_scale.c"]
+    assert "const float c_in = c[i];\n" in source
+    assert "c[i] = c_in + a[i];\n" in source
+    assert "d[i] = c_in * 0x1.0000000000000p+1f;\n" in source
+    compiled = _compile_cpu(UpdateAndScale, tmp_path, target)
+    a, c, d = torch.randn(129), torch.randn(129), torch.empty(129)
+    before = c.clone()
+    compiled(a, c, d)
+    assert torch.equal(c, before + a)
+    assert torch.equal(d, before * 2.0)
 
 
 def test_rejects_non_fp32_tensors():
@@ -2054,6 +2151,7 @@ def test_matmul_sme_codegen_and_config():
     assert "const uint64_t panel = 2 * svcntsw();" in source  # SVL is read at run time
     assert "ap_panel[q * panel + r] = a_row[q];" in source
     assert "mm_sme_tiles(ap, b, c);" in source
+    assert "// Returns 0, or 1 when the workspace cannot be allocated." in source
     assert config["operation"] == "matmul"
     assert config["engine"] == sve_codegen.MATMUL_ENGINE_SME
     assert config["matmul"] == {
@@ -2139,8 +2237,186 @@ def test_matmul_parameter_names_avoid_header_macros():
         "(const float* restrict NAN_1, const float* restrict EXIT_SUCCESS_1, "
         "float* restrict math_errhandling_1)"
     )
-    for target in (sve_codegen.SVETargetConfig(), sve_codegen.SVETargetConfig.sme()):
+    for target in (sve_codegen.SVETargetConfig(), sve_codegen.SVETargetConfig.sme(), _SVE_MATMUL_TARGET):
         assert f"int mm_kernel{expected} {{" in sve_codegen.generate(lowered, target)["kernels/sve/mm.c"]
+
+
+# Vector-length agnostic, so one build runs at every SVE vector length.
+_SVE_MATMUL_TARGET = sve_codegen.SVETargetConfig(
+    vector_bits=None, matmul_engine=sve_codegen.MATMUL_ENGINE_SVE
+)
+
+
+def test_matmul_sve_codegen_and_config():
+    files = sve_codegen.generate(_lower(_matmul(13, 7, 19)), _SVE_MATMUL_TARGET)
+    source = files["kernels/sve/mm.c"]
+    config = json.loads(files["kernels/sve/mm.json"])
+
+    assert "#include <arm_sve.h>" in source and "arm_sme" not in source and "malloc" not in source
+    assert "int mm_kernel(const float* restrict a, const float* restrict b, float* restrict c) {" in source
+    assert "const uint64_t t = svcntw();" in source  # the vector length is read at run time
+    assert "// Returns 0; it allocates nothing." in source
+    # M = 13 is one full block of 8 rows plus a block of the remaining 5.
+    assert "for (uint64_t i = 0; i < 8; i += 8) {" in source
+    assert "const uint64_t i = 8;" in source
+    assert source.count("acc7_1 = svmla_lane_f32(acc7_1, b1_3, aq7, 3);") == 1
+    assert "acc4_1 = svmla_lane_f32(acc4_1, b1_3, aq4, 3);" in source
+    # Each row loads four K steps of A at once, replicated per 128-bit segment;
+    # K steps past a multiple of 4 multiply by a broadcast scalar instead.
+    assert "const svfloat32_t aq0 = svld1rq_f32(all, a0 + q);" in source
+    assert "acc0_0 = svmla_n_f32_x(all, acc0_0, b0, a0[q]);" in source
+    # Later K blocks continue each output's chain from the stored partial sum.
+    assert "acc0_0 = svld1_f32(pn0, c0 + j);" in source
+    assert "acc0_0 = svdup_n_f32(0.0f);" in source
+    assert "svst1_f32(pn1, c4 + j1, acc4_1);" in source
+    assert config["engine"] == sve_codegen.MATMUL_ENGINE_SVE
+    assert config["flags"] == ["-O3", "-march=armv8.2-a+sve"]
+    assert config["link_flags"] == []  # FMLA intrinsics need no libm
+    assert config["matmul"]["m"] == 13 and config["return_indices"] == [2]
+
+
+def test_matmul_sve_full_row_blocks_need_no_remainder_block():
+    source = sve_codegen.generate(_lower(_matmul(16, 4, 5)), _SVE_MATMUL_TARGET)["kernels/sve/mm.c"]
+    assert "for (uint64_t i = 0; i < 16; i += 8) {" in source
+    assert "const uint64_t i =" not in source
+    small = sve_codegen.generate(_lower(_matmul(3, 4, 5)), _SVE_MATMUL_TARGET)["kernels/sve/mm.c"]
+    assert "for (uint64_t i = 0;" not in small and "const uint64_t i = 0;" in small
+    assert "aq3" not in small  # a three-row block declares three rows only
+
+
+def test_matmul_sve_windows_use_offsets_and_leading_dimensions():
+    files = sve_codegen.generate(_lower(_windowed_matmul()), _SVE_MATMUL_TARGET)
+    source = files["kernels/sve/window_mm.c"]
+    # Window origins: A 3 * 12 + 2, B 1 * 40 + 5, C 4 * 50 + 6.
+    assert "const float* a0 = a + 38 + (i + 0) * 12;" in source
+    assert "float* c4 = c + 206 + (i + 4) * 50;" in source
+    assert "svld1_f32(pn1, b + 45 + (q + 2) * 40 + j1)" in source
+    assert "svld1_f32(pn0, b + 45 + q * 40 + j)" in source
+    assert "svwhilelt_b32_u64(j + t, 19)" in source
+
+
+def test_matmul_sve_parameter_names_avoid_kernel_locals():
+    @pl.program
+    class Clash:
+        @pl.function(type=pl.FunctionType.InCore)
+        def mm(
+            self,
+            t: pl.Tensor[[4, 3], pl.FP32],
+            acc0_0: pl.Tensor[[3, 5], pl.FP32],
+            b1_3: pl.Out[pl.Tensor[[4, 5], pl.FP32]],
+        ) -> pl.Tensor[[4, 5], pl.FP32]:
+            b1_3 = pl.tensor.assemble(b1_3, pl.matmul(t, acc0_0), [0, 0])
+            return b1_3
+
+    lowered = _lower(Clash)
+    source = sve_codegen.generate(lowered, _SVE_MATMUL_TARGET)["kernels/sve/mm.c"]
+    assert "int mm_kernel(const float* restrict t_1, const float* restrict acc0_0_1, " in source
+    assert "float* restrict b1_3_1) {" in source
+    # The SVE kernel's locals are reserved for that engine only.
+    portable = sve_codegen.generate(lowered)["kernels/sve/mm.c"]
+    assert "int mm_kernel(const float* restrict t, const float* restrict acc0_0, " in portable
+
+
+def test_matmul_engine_selection_and_validation():
+    lowered = _lower(_matmul(4, 3, 5))
+
+    def engine(target):
+        return json.loads(sve_codegen.generate(lowered, target)["kernels/sve/mm.json"])["engine"]
+
+    # "auto" keeps the earlier choice: SME when the target enables it, else portable.
+    assert engine(sve_codegen.SVETargetConfig()) == sve_codegen.MATMUL_ENGINE_PORTABLE
+    assert engine(sve_codegen.SVETargetConfig.sme()) == sve_codegen.MATMUL_ENGINE_SME
+    assert engine(_SVE_MATMUL_TARGET) == sve_codegen.MATMUL_ENGINE_SVE
+    portable_on_sme = replace(sve_codegen.SVETargetConfig.sme(), matmul_engine="portable")
+    assert engine(portable_on_sme) == sve_codegen.MATMUL_ENGINE_PORTABLE
+    # A fixed vector length is allowed: the kernel is then correct only at that length.
+    fixed = replace(_SVE_MATMUL_TARGET, vector_bits=256)
+    assert json.loads(sve_codegen.generate(lowered, fixed)["kernels/sve/mm.json"])["flags"][-1] == (
+        "-msve-vector-bits=256"
+    )
+    with pytest.raises(ValueError, match="matmul_engine must be one of"):
+        sve_codegen.SVETargetConfig(matmul_engine="neon")
+    with pytest.raises(ValueError, match="matmul_engine='sve' needs a march that names SVE"):
+        sve_codegen.SVETargetConfig(march="armv8.2-a+sme", vector_bits=None, matmul_engine="sve")
+    with pytest.raises(ValueError, match="matmul_engine='sve' needs a march that names SVE"):
+        sve_codegen.SVETargetConfig(compiler="cc", march="native", vector_bits=None, matmul_engine="sve")
+    with pytest.raises(ValueError, match="matmul_engine='sme' needs an SME-enabled march"):
+        sve_codegen.SVETargetConfig(matmul_engine="sme")
+
+
+@pytest.mark.parametrize(
+    "march,expected",
+    [
+        ("armv8.2-a+sve", True),
+        ("armv8.2-a+sve2", True),
+        ("armv8.2-a+sve+sme", True),
+        ("armv8.2-a+sme", False),
+        ("armv8.2-a", False),
+        ("native", False),
+        ("armv9-a", True),  # Armv9-A includes SVE2
+        ("armv9-a+nosve", False),
+        ("armv8.2-a+sve2+nosve2", True),  # the base SVE that +sve2 implied stays
+        ("armv8.2-a+sve+nosve", False),
+        ("armv8.2-a+nosve+sve", True),
+        ("armv9-a+ssve-fp8fma", True),  # streaming-SVE extensions do not cancel SVE
+    ],
+)
+def test_sve_modifiers_apply_left_to_right(march, expected):
+    assert sve_codegen.SVETargetConfig(march=march, vector_bits=None).uses_sve is expected
+
+
+@functools.cache
+def _sve_intrinsics_compiler() -> str | None:
+    """Return $PYPTO_TEST_SVE_CC (default cc) when it compiles SVE intrinsics on this AArch64 host.
+
+    GCC 10 and later and Clang provide the intrinsics the SVE matmul engine
+    uses; an older or SVE-less compiler makes the SVE tests skip instead of fail.
+    """
+    if platform.machine() != "aarch64":
+        return None
+    compiler = os.environ.get("PYPTO_TEST_SVE_CC", "cc")
+    if shutil.which(compiler) is None:
+        return None
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "probe.c"
+        source.write_text(
+            "#include <arm_sve.h>\n"
+            "svfloat32_t probe(svfloat32_t a, svfloat32_t b, svfloat32_t c) {\n"
+            "    return svmla_lane_f32(a, b, svld1rq_f32(svptrue_b32(), (const float*)0), 1);\n"
+            "}\n"
+        )
+        command = [
+            compiler,
+            "-march=armv8.2-a+sve",
+            "-c",
+            str(source),
+            "-o",
+            str(Path(directory) / "probe.o"),
+        ]
+        result = subprocess.run(command, capture_output=True, check=False)
+    return compiler if result.returncode == 0 else None
+
+
+@pytest.mark.skipif(
+    _sve_intrinsics_compiler() is None, reason="needs an AArch64 compiler with SVE intrinsics"
+)
+def test_matmul_sve_compiles_to_fmla_by_element(tmp_path):
+    compiler = _sve_intrinsics_compiler()
+    assert compiler is not None
+    source = tmp_path / "mm.c"
+    source.write_text(
+        sve_codegen.generate(_lower(_matmul(13, 7, 19)), _SVE_MATMUL_TARGET)["kernels/sve/mm.c"]
+    )
+    assembly = tmp_path / "mm.s"
+    subprocess.run(
+        [compiler, "-O3", "-march=armv8.2-a+sve", "-S", str(source), "-o", str(assembly)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    # Only the multiply is checked: a compiler may load the four A values with
+    # LD1RQW or with LDR Q plus a quadword DUP.
+    assert re.search(r"\bfmla\s+z\d+\.s,\s*z\d+\.s,\s*z[0-7]\.s\[[0-3]\]", assembly.read_text())
 
 
 def _padded_k_matmul():
@@ -2748,11 +3024,16 @@ def _sme_test_compiler() -> str | None:
     return compiler if libc.getauxval(26) & (1 << 23) else None
 
 
-def _run_with_svl(svl_bytes: int, function) -> None:
-    """Run function in a new thread whose streaming vector length is svl_bytes.
+_PR_SVE_SET_VL = 50
+_PR_SME_SET_VL = 63
 
-    PR_SME_SET_VL changes only the calling thread, so the test thread's SVL is
-    left alone. Raises pytest.skip when the CPU does not offer that length.
+
+def _run_with_svl(svl_bytes: int, function, set_option: int = _PR_SME_SET_VL) -> None:
+    """Run function in a new thread whose streaming (or, with PR_SVE_SET_VL, SVE) vector length is svl_bytes.
+
+    Both prctl options change only the calling thread, so the test thread's
+    lengths are left alone. Raises pytest.skip when the CPU does not offer that
+    length (the kernel then grants a shorter one).
     """
     libc = ctypes.CDLL(None, use_errno=True)
     libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
@@ -2762,9 +3043,9 @@ def _run_with_svl(svl_bytes: int, function) -> None:
 
     def body() -> None:
         try:
-            granted = libc.prctl(63, svl_bytes, 0, 0, 0)  # PR_SME_SET_VL
+            granted = libc.prctl(set_option, svl_bytes, 0, 0, 0)
             if granted < 0 or granted & 0xFFFF != svl_bytes:
-                skips.append(f"SVL {svl_bytes * 8} is not available (prctl returned {granted})")
+                skips.append(f"vector length {svl_bytes * 8} is not available (prctl returned {granted})")
                 return
             function()
         except BaseException as error:  # re-raised in the test thread below
@@ -2821,6 +3102,103 @@ def test_matmul_sme_executes_bit_exact_at_each_svl(tmp_path, svl_bits):
         assert _bits(c).item() == 0x7FC00000
 
     _run_with_svl(svl_bits // 8, check)
+
+
+def _sve_test_compiler() -> str | None:
+    """Return the C compiler for SVE execution tests when this Linux host has SVE."""
+    compiler = _sve_intrinsics_compiler()
+    if compiler is None or platform.system() != "Linux":
+        return None
+    libc = ctypes.CDLL(None)
+    libc.getauxval.argtypes = [ctypes.c_ulong]
+    libc.getauxval.restype = ctypes.c_ulong
+    if not libc.getauxval(16) & (1 << 22):  # AT_HWCAP, HWCAP_SVE
+        return None
+    return compiler
+
+
+@pytest.mark.skipif(_sve_test_compiler() is None, reason="needs an SVE host")
+@pytest.mark.parametrize("vl_bits", [128, 256, 512])
+def test_matmul_sve_executes_bit_exact_at_each_vector_length(tmp_path, vl_bits):
+    """One vector-length-agnostic build per shape, run at each SVE length the CPU offers.
+
+    With T = VL / 32 lanes and 2T-column panels, the shapes put N at and around
+    T and 2T for 128 to 512 bits; M at every remainder 0-7 of the 8-row block
+    (8, 9, 10, 11, 12, 13, 14, 7); K below and past a multiple of 4; and K past
+    the 256-step block, where later blocks reload the partial sums: 257 (the
+    second block is one tail step), 262 (one 4-step round and two tail steps)
+    and 300 (4-step rounds only).
+
+    Torch runs only in this thread, at the process's default vector length:
+    some Torch builds carry SVE kernels for one fixed length, chosen once per
+    process, which would compute garbage in the worker thread at another
+    length. The worker only calls the kernels on tensors prepared here.
+    """
+    compiler = _sve_test_compiler()
+    assert compiler is not None
+    target = replace(_SVE_MATMUL_TARGET, compiler=compiler)
+    shapes = [
+        (1, 1, 1),
+        (13, 7, 19),
+        (8, 4, 16),
+        (9, 5, 33),
+        (10, 6, 17),
+        (11, 9, 31),
+        (12, 3, 65),
+        (14, 262, 9),
+        (7, 3, 65),
+        (33, 65, 47),
+        (16, 257, 8),
+        (5, 300, 9),
+    ]
+    # (callable, a, b, preallocated output, expected bits; None means any NaN)
+    calls: list[
+        tuple[cpu_program.CPUCompiledProgram, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]
+    ] = []
+    for i, (m, k, n) in enumerate(shapes):
+        compiled = _compile_cpu(_matmul(m, k, n), tmp_path / f"mm{i}", target)
+        assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+        assert compiled._config["engine"] == sve_codegen.MATMUL_ENGINE_SVE
+        generator = torch.Generator().manual_seed(m * 1000 + k * 10 + n)
+        a, b = torch.randn(m, k, generator=generator), torch.randn(k, n, generator=generator)
+        expected = torch.from_numpy(_matmul_reference(a.numpy(), b.numpy()))
+        calls.append((compiled, a, b, torch.full((m, n), float("nan")), expected))
+    window = _compile_cpu(_windowed_matmul(), tmp_path / "window", target)
+    assert isinstance(window, cpu_program.CPUCompiledProgram)
+    a, b = torch.randn(20, 12), torch.randn(9, 40)
+    expected = torch.full((30, 50), -7.0)
+    expected[4:17, 6:25] = torch.from_numpy(_matmul_reference(a[3:16, 2:9].numpy(), b[1:8, 5:24].numpy()))
+    calls.append((window, a, b, torch.full((30, 50), -7.0), expected))
+    # K = 1 and 2 take the scalar-multiplier tail; K = 4 (zero-padded) takes
+    # FMLA by element. Both must fuse each step in K order, like fmaf: from
+    # -(1 + 2^-11), adding (1 + 2^-12)^2 = 1 + 2^-11 + 2^-24 keeps 2^-24.
+    # Subnormal products are kept, not flushed to zero; inf * 0 is NaN.
+    singles = {k: _compile_cpu(_matmul(1, k, 1), tmp_path / f"k{k}", target) for k in (1, 2, 4)}
+    lhs, rhs = [-(1 + 2.0**-11), 1 + 2.0**-12], [1.0, 1 + 2.0**-12]
+    for k, row, column, value in [
+        (2, lhs, rhs, 2.0**-24),
+        (4, [*lhs, 0.0, 0.0], [*rhs, 0.0, 0.0], 2.0**-24),
+        (1, [2.0**-130], [1.0], 2.0**-130),
+        (4, [2.0**-130, 0.0, 0.0, 0.0], [1.0] * 4, 2.0**-130),
+        (1, [float("inf")], [0.0], None),
+        (4, [float("inf"), 0.0, 0.0, 0.0], [0.0] * 4, None),
+    ]:
+        compiled = singles[k]
+        assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+        product = None if value is None else torch.tensor([[value]])
+        out = torch.full((1, 1), float("nan") if value is not None else 0.0)
+        calls.append((compiled, torch.tensor([row]), torch.tensor([column]).t().contiguous(), out, product))
+
+    def run_kernels() -> None:
+        for compiled, a, b, c, _ in calls:
+            assert compiled(a, b, c) is None  # a full call allocates no tensor
+
+    _run_with_svl(vl_bits // 8, run_kernels, set_option=_PR_SVE_SET_VL)
+    for compiled, a, b, c, expected in calls:
+        if expected is None:
+            assert torch.isnan(c).all(), compiled._config["matmul"]
+        else:
+            assert torch.equal(_bits(c), _bits(expected)), compiled._config["matmul"]
 
 
 @pytest.mark.skipif(_sme_test_compiler() is None, reason="needs an SME host and PYPTO_TEST_SME_CC")

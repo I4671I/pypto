@@ -12,8 +12,9 @@
 The CPU backend reuses the generic frontend passes and stops at early Tile IR
 (``OptimizationStrategy.CPUSVE``). Each InCore function becomes one C kernel.
 Element-wise and RowSum loops are auto-vectorized for SVE by the C compiler; a
-single FP32 matrix multiplication uses SME outer products (``FMOPA``) when the
-target enables SME, and a portable fused multiply-add loop otherwise. See
+single FP32 matrix multiplication uses SME outer products (``FMOPA``), a
+register-blocked SVE ``FMLA`` kernel, or a portable fused multiply-add loop,
+as ``SVETargetConfig.matmul_engine`` selects. See
 ``docs/en/dev/codegen/03-sve_codegen.md``.
 """
 
@@ -109,11 +110,24 @@ _C_RESERVED_RE = re.compile(
 # -msve-vector-bits accepts the power-of-two SVE lengths only.
 _SVE_VECTOR_BITS = (128, 256, 512, 1024, 2048)
 
-# Matmul engines; see _MatmulEmitter. Both compute every output element as the
-# same K-ordered chain of fused multiply-adds starting from +0.0, so they give
-# identical results and the portable one is a reference for the SME one.
+# Matmul engines; see _MatmulEmitter. All three compute every output element as
+# the same K-ordered chain of fused multiply-adds starting from +0.0, so they
+# give identical results (NaN payloads aside) and the portable one is a
+# reference for the others. "auto" keeps the historical choice: SME when the
+# target enables it, portable otherwise.
+MATMUL_ENGINE_AUTO = "auto"
 MATMUL_ENGINE_SME = "sme"
+MATMUL_ENGINE_SVE = "sve"
 MATMUL_ENGINE_PORTABLE = "portable"
+_MATMUL_ENGINES = (MATMUL_ENGINE_AUTO, MATMUL_ENGINE_SME, MATMUL_ENGINE_SVE, MATMUL_ENGINE_PORTABLE)
+# SVE engine register block: rows of A per block. With two vectors of columns
+# that is 16 accumulators, plus 8 replicated A quadwords (FMLA by element takes
+# its indexed operand from z0-z7) and 2 B vectors: 26 of the 32 Z registers.
+_SVE_MATMUL_ROWS = 8
+# K steps per SVE block. The B panel of one block (this many rows of 2 vectors,
+# 32 KiB at 512 bits, 16 KiB at 256) stays in a 64 KiB L1 while every row block
+# of A streams past it. A multiple of 4, the K steps one 128-bit A load covers.
+_SVE_MATMUL_K_BLOCK = 256
 # The largest SME streaming vector is 2048 bits, 64 FP32 lanes. A packed row
 # panel spans two ZA tiles, so it never has more rows than this bound.
 _MAX_SME_PANEL_ROWS = 2 * 2048 // 32
@@ -151,8 +165,9 @@ class SVETargetConfig:
             vector-length-agnostic code.
         compiler: C compiler driver recorded in the build config.
         march: ``-march`` value. It must enable SVE, and SME when
-            ``streaming`` is set. A matmul kernel uses SME outer products
-            when it includes ``+sme`` and a portable FMA loop otherwise.
+            ``streaming`` is set. With ``matmul_engine="auto"``, a matmul
+            kernel uses SME outer products when it includes ``+sme`` and a
+            portable FMA loop otherwise.
         opt_level: Optimization flag.
         interleave: Emit ``interleave(enable)`` in the loop pragma. Disabled by
             default: the SVE predicated loop already covers the tail without a
@@ -174,6 +189,14 @@ class SVETargetConfig:
             float64 for accuracy; input and output tensors remain float32.
         link_flags: Extra driver flags placed after the source when the CPU
             runtime links the shared library, e.g. ``--rtlib=compiler-rt``.
+        matmul_engine: Kernel for an FP32 matmul. ``"auto"`` (default) picks
+            ``"sme"`` when ``march`` enables SME and ``"portable"`` otherwise.
+            ``"sve"`` selects register-blocked SVE FMLA code, which needs a
+            ``march`` that names SVE; with ``vector_bits=None`` one build
+            serves every SVE vector length, e.g. 256-bit Kunpeng 920F and
+            512-bit LSKP cores. ``"sme"`` needs an SME-enabled ``march``;
+            ``"portable"`` builds for any target. Element-wise and RowSum
+            kernels ignore this setting.
     """
 
     vector_bits: int | None = 512
@@ -188,6 +211,7 @@ class SVETargetConfig:
     row_sum_accumulators: int = 64
     row_sum_acc_dtype: str = "float64"
     link_flags: tuple[str, ...] = ()
+    matmul_engine: str = MATMUL_ENGINE_AUTO
 
     @classmethod
     def native(cls) -> "SVETargetConfig":
@@ -242,6 +266,29 @@ class SVETargetConfig:
                 enabled.update(("sme", modifier))
         return "sme" in enabled
 
+    @property
+    def uses_sve(self) -> bool:
+        """Whether ``march`` names non-streaming SVE.
+
+        An Armv9-A base implies SVE (through SVE2); otherwise ``+sve`` or an
+        extension named after it (``+sve2``, ``+sve2-aes``) enables it.
+        Modifiers apply left to right: ``+nosve`` cancels every earlier SVE
+        extension, while ``+nosve2`` keeps the base SVE. Extensions that imply
+        SVE without naming it (``+f32mm``) and ``march="native"`` are not
+        modelled, so code that needs SVE must name it; neither is a later
+        ``+nofp`` or ``+nosimd``, which would also disable SVE.
+        """
+        base, *modifiers = self.march.split("+")
+        enabled: set[str] = {"sve"} if base.startswith("armv9") else set()
+        for modifier in modifiers:
+            if modifier == "nosve":
+                enabled.clear()
+            elif modifier.startswith("nosve"):
+                enabled.discard(modifier[2:])
+            elif modifier.startswith("sve"):
+                enabled.update(("sve", modifier))
+        return "sve" in enabled
+
     def __post_init__(self) -> None:
         # Exact type checks, like the fields below: a list would make the frozen config unhashable.
         if type(self.link_flags) is not tuple or any(type(flag) is not str for flag in self.link_flags):
@@ -277,6 +324,24 @@ class SVETargetConfig:
             raise ValueError(
                 f"streaming kernels need an SME-enabled march such as 'armv9-a+sme', got '{self.march}'"
             )
+        if type(self.matmul_engine) is not str or self.matmul_engine not in _MATMUL_ENGINES:
+            raise ValueError(f"matmul_engine must be one of {_MATMUL_ENGINES}, got {self.matmul_engine!r}")
+        if self.matmul_engine == MATMUL_ENGINE_SME and not self.uses_sme:
+            raise ValueError(
+                f"matmul_engine='sme' needs an SME-enabled march such as 'armv8.2-a+sme', got '{self.march}'"
+            )
+        if self.matmul_engine == MATMUL_ENGINE_SVE and not self.uses_sve:
+            raise ValueError(
+                "matmul_engine='sve' needs a march that names SVE, such as 'armv8.2-a+sve', "
+                f"got '{self.march}'"
+            )
+
+    @property
+    def resolved_matmul_engine(self) -> str:
+        """The matmul engine this target builds: ``matmul_engine`` with "auto" resolved."""
+        if self.matmul_engine != MATMUL_ENGINE_AUTO:
+            return self.matmul_engine
+        return MATMUL_ENGINE_SME if self.uses_sme else MATMUL_ENGINE_PORTABLE
 
     def compile_flags(self) -> list[str]:
         """Return the compiler flags that select this target."""
@@ -399,8 +464,14 @@ class _KernelEmitter:
     each store becomes one assignment. Inlining is valid because tiles are SSA
     values and every supported op is pure; a load from a tensor that an earlier
     store wrote is rejected, because the fused loop would read it before the
-    store finished. FP32 scalar parameters become C ``float`` arguments passed
-    by value, and scalar constants become exact fp32 literals.
+    store finished. A tile holds its window as it was at the load, while the
+    fused loop interleaves the kernel's stores with its reads, so a load from
+    a writable (Out/InOut) parameter is copied into a per-iteration local
+    before any store to that tensor, and a store window that starts inside a
+    loaded window of the same tensor, ahead of it, is rejected (see
+    :meth:`_check_store_after_loads`). FP32 scalar parameters become C
+    ``float`` arguments passed by value, and scalar constants become exact
+    fp32 literals.
     """
 
     def __init__(self, func: _ir_core.Function, target: SVETargetConfig):
@@ -420,6 +491,12 @@ class _KernelEmitter:
         self._param_shapes: dict[int, list[int]] = {}
         # Store offsets per output parameter; all windows share self._extent.
         self._store_offsets: dict[str, list[int]] = {}
+        # Loads from writable parameters: C name -> {load offset: name of the
+        # per-iteration local holding the loaded element}. See _emit_load.
+        self._writable_loads: dict[str, dict[int, str]] = {}
+        # C identifiers already taken by parameters, reserved names and
+        # locals; filled by _bind_params so locals never shadow a parameter.
+        self._used_names: set[str] = set()
         self._assignments: list[str] = []
         self._extent: int | None = None
         self._returns: list[int] = []
@@ -485,6 +562,7 @@ class _KernelEmitter:
                 else ""
             )
             c_params.append(f"{param_type.dtype.to_c_type_string()}* {qualifier}{name}")
+        self._used_names = used
         return c_params
 
     def _check_dense_layout(self, name: str, param_type: _ir_core.TensorType) -> None:
@@ -594,9 +672,52 @@ class _KernelEmitter:
                 f"tile.load window [{offset}, {offset + extent}) exceeds '{name}' of length {tensor_extent}"
             )
         self._use_extent(extent)
-        self._tiles[var.unique_id] = _TileElement(self._element(name, offset), extent)
         if self._param_directions[param_id] == _ir_core.ParamDirection.In:
+            # The kernel never writes an input, so reading it in place at
+            # every use sees the loaded value.
+            self._tiles[var.unique_id] = _TileElement(self._element(name, offset), extent)
             self._prefetch_sources.add((name, offset))
+            return
+        # A writable parameter may be stored to later in the same iteration
+        # (always at the same element when the offsets are equal). Read the
+        # element once, into a local declared where the load stands. That is
+        # before any store to this tensor, since a load after a store to it is
+        # rejected above; stores to other tensors made earlier cannot change
+        # it, because writable parameters must not overlap. Every use then sees
+        # the loaded value. Stores to other elements of this window, made by
+        # other iterations, are checked by _check_store_after_loads.
+        locals_by_offset = self._writable_loads.setdefault(name, {})
+        if offset not in locals_by_offset:
+            local = _rename_parameter(f"{name}_in", self._used_names)
+            self._used_names.add(local)
+            locals_by_offset[offset] = local
+            self._assignments.append(f"const float {local} = {self._element(name, offset)};")
+        self._tiles[var.unique_id] = _TileElement(locals_by_offset[offset], extent)
+
+    def _check_store_after_loads(self, name: str, offset: int) -> None:
+        """Reject a store that overwrites part of a loaded window before the loop reads it.
+
+        Iteration ``i`` reads element ``i + load_offset`` of each loaded window
+        and then writes element ``i + offset`` of the stored one. For a store
+        ``d = offset - load_offset`` elements ahead of a load of the same
+        tensor, element ``i + offset`` is loaded by the later iteration
+        ``i + d``, which would read the stored value where the tile holds the
+        old one (``c[i + 1] = c[i] + c[i]`` turns ``[1, 3, 5]`` into
+        ``[1, 2, 4]`` instead of ``[1, 2, 6]``). A store at the load's offset
+        reads each element before writing it in the same iteration, a store
+        behind the load writes elements earlier iterations already read, and
+        windows ``extent`` or more apart never meet, so those are accepted.
+        """
+        assert self._extent is not None  # a store follows the load that set it
+        for load_offset in self._writable_loads.get(name, {}):
+            ahead = offset - load_offset
+            if 0 < ahead < self._extent:
+                raise self._error(
+                    f"tile.store window at offset {offset} of '{name}' starts {ahead} element(s) after "
+                    f"a tile.load window of the same tensor at offset {load_offset}; the fused loop "
+                    "would overwrite elements before later iterations load them. Store at the load's "
+                    f"offset, before it, or at least {self._extent} elements after it"
+                )
 
     def _emit_store(self, var: _ir_core.Var, call: _ir_core.Call) -> None:
         # tile.store(tile, offsets, output_tensor) -> the updated output tensor
@@ -612,6 +733,7 @@ class _KernelEmitter:
                 f"tile.store window [{offset}, {offset + value.extent}) exceeds '{name}' "
                 f"of length {tensor_extent}"
             )
+        self._check_store_after_loads(name, offset)
         # Fusing reorders stores across iterations: with windows [0, 16) and
         # [8, 24), iteration i + 8 rewrites element i + 8 with the first tile
         # after iteration i stored the second one there. Equal offsets keep
@@ -708,7 +830,8 @@ class _KernelEmitter:
                 raise self._error(
                     f"{type(stmt).__name__} is not supported yet; only straight-line tile code is"
                 )
-        if not self._assignments:
+        # Snapshot locals of writable loads are assignments too; count stores.
+        if not self._store_offsets:
             raise self._error("the function stores no tile, so there is nothing to generate")
 
     # ------------------------------------------------------------------ output
@@ -1116,6 +1239,26 @@ class _MatrixWindow:
 _MATMUL_IDENTIFIERS = frozenset(
     "i j q r i0 q0 q1 panel padded_rows ap ap_panel a_row a_iq b_row c_row malloc free svcntsw fmaf".split()
 )
+
+
+def _sve_matmul_identifiers() -> frozenset[str]:
+    """Every identifier the SVE matmul kernel declares or calls (see _MatmulEmitter._sve_kernel)."""
+    rows = range(_SVE_MATMUL_ROWS)
+    fixed = (
+        "t all j j1 pn0 pn1 q q0 q1 q4 i b0 b1 svcntw svptrue_b32 svwhilelt_b32_u64 svdup_n_f32 "
+        "svld1_f32 svld1rq_f32 svmla_lane_f32 svmla_n_f32_x svst1_f32 svfloat32_t svbool_t"
+    ).split()
+    return frozenset(
+        [
+            *fixed,
+            *(f"{prefix}{r}" for prefix in ("a", "c", "aq") for r in rows),
+            *(f"acc{r}_{half}" for r in rows for half in (0, 1)),
+            *(f"b{half}_{step}" for half in (0, 1) for step in range(4)),
+        ]
+    )
+
+
+_SVE_MATMUL_IDENTIFIERS = _sve_matmul_identifiers()
 # Compiler options that fix the SVE or streaming vector length.
 _VECTOR_WIDTH_FLAGS = ("-msve-vector-bits", "-msve-streaming-vector-bits")
 # Object-like macros that the matmul kernels' extra headers define: <math.h>
@@ -1152,17 +1295,21 @@ class _MatmulEmitter(_KernelEmitter):
     multiplied and written. Transposed views, accumulating matmuls, element-wise
     prologues and epilogues are rejected.
 
-    ``tile.matmul`` accumulates FP32 products from zero along K. Both engines
-    evaluate each output element as ``acc = fmaf(a[i][q], b[q][j], acc)`` for
+    ``tile.matmul`` accumulates FP32 products from zero along K. Every engine
+    evaluates each output element as ``acc = fmaf(a[i][q], b[q][j], acc)`` for
     ``q = 0 .. K-1`` from ``acc = +0.0``: FMOPA updates each ZA element with
-    one fused multiply-add per outer product, and the portable loop calls
-    ``fmaf`` explicitly, so the two engines agree bit for bit and no
-    ``-ffp-contract`` setting can change either. NaN results are the one
-    exception: FMOPA writes the default NaN, whereas ``fmaf`` under Linux's
-    default FPCR.DN=0 propagates an input NaN's payload and sign. The default
-    NaN is 0x7fc00000 under Linux's default FPCR.AH=0; a FEAT_AFP core running
-    with FPCR.AH=1 sets its sign bit. Measured on an LSKP SME core, subnormal,
-    signed-zero, overflow and invalid-operation results agree bit for bit.
+    one fused multiply-add per outer product, SVE FMLA does the same per
+    vector lane, and the portable loop calls ``fmaf`` explicitly, so the
+    engines agree bit for bit and no ``-ffp-contract`` setting can change
+    them. NaN results are the one exception: FMOPA writes the default NaN,
+    whereas ``fmaf`` and FMLA under Linux's default FPCR.DN=0 propagate an
+    input NaN's payload and sign. When more than one operand is NaN, which
+    one propagates depends on operand order, which the compiler may choose
+    (multiplication commutes), so the SVE and portable engines may differ
+    there too. The default NaN is 0x7fc00000 under Linux's default FPCR.AH=0; a FEAT_AFP
+    core running with FPCR.AH=1 sets its sign bit. Measured on an LSKP SME
+    core, subnormal, signed-zero, overflow and invalid-operation results of
+    the SME and portable engines agree bit for bit.
 
     The C entry ``int <func>_kernel(<tensor pointers in parameter order>)``
     returns 0, or 1 when the SME engine cannot allocate its packing workspace.
@@ -1172,7 +1319,7 @@ class _MatmulEmitter(_KernelEmitter):
 
     def __init__(self, func: _ir_core.Function, target: SVETargetConfig):
         super().__init__(func, target)
-        self._engine = MATMUL_ENGINE_SME if target.uses_sme else MATMUL_ENGINE_PORTABLE
+        self._engine = target.resolved_matmul_engine
         # Loaded tile var id -> the parameter window it holds.
         self._windows: dict[int, _MatrixWindow] = {}
         # Loaded tile var ids the matmul consumes.
@@ -1184,7 +1331,12 @@ class _MatmulEmitter(_KernelEmitter):
         return f"{self._func.name}_sme_tiles"
 
     def _reserved_identifiers(self) -> set[str]:
-        return {*_MATMUL_IDENTIFIERS, *_MATMUL_HEADER_MACROS, self._tiles_symbol, *_C_RESERVED}
+        # The SVE kernel's locals are reserved only for that engine, so the
+        # parameter names of SME and portable kernels stay as they were.
+        engine_names: frozenset[str] = (
+            _SVE_MATMUL_IDENTIFIERS if self._engine == MATMUL_ENGINE_SVE else frozenset()
+        )
+        return {*_MATMUL_IDENTIFIERS, *engine_names, *_MATMUL_HEADER_MACROS, self._tiles_symbol, *_C_RESERVED}
 
     def _parameter_shape(self, param_type: _ir_core.TensorType, name: str) -> list[int]:
         dims = list(param_type.shape)
@@ -1385,15 +1537,24 @@ class _MatmulEmitter(_KernelEmitter):
             f"{self._param_names[param.unique_id]}"
             for param, direction in zip(self._func.params, self._func.param_directions)
         )
+        # Only the SME entry allocates (its packed-A workspace), so only it can fail.
+        status = (
+            "// Returns 0, or 1 when the workspace cannot be allocated."
+            if self._engine == MATMUL_ENGINE_SME
+            else "// Returns 0; it allocates nothing."
+        )
         lines = [
             f"// Generated by pypto.ir.sve_codegen from InCore function '{self._func.name}' "
             f"(matmul, {self._engine} engine).",
             f"// {out.describe()} = {lhs.describe()} @ {rhs.describe()} in FP32. Each output element is",
-            "// the K-ordered chain of fused multiply-adds from +0.0. Returns 0, or 1 when the",
-            "// workspace cannot be allocated. The output must not overlap either input.",
+            "// the K-ordered chain of fused multiply-adds from +0.0. The output must not overlap",
+            "// either input.",
+            status,
         ]
         if self._engine == MATMUL_ENGINE_SME:
             lines += self._sme_kernel(params, lhs, rhs, out)
+        elif self._engine == MATMUL_ENGINE_SVE:
+            lines += self._sve_kernel(params, lhs, rhs, out)
         else:
             lines += self._portable_kernel(params, lhs, rhs, out)
         return "\n".join(lines) + "\n"
@@ -1431,6 +1592,123 @@ class _MatmulEmitter(_KernelEmitter):
             "    return 0;",
             "}",
         ]
+
+    def _sve_kernel(
+        self, params: str, lhs: _MatrixWindow, rhs: _MatrixWindow, out: _MatrixWindow
+    ) -> list[str]:
+        """Return a register-blocked, vector-length-agnostic SVE FMLA kernel.
+
+        Let T = ``svcntw()``, the FP32 lanes of one SVE vector, read at run
+        time, so with ``vector_bits=None`` one build serves every vector
+        length. The output is computed in blocks of R = _SVE_MATMUL_ROWS rows
+        by 2T columns, whose 2R accumulators stay in Z registers for a whole K
+        block. Every four K steps, the block loads the four A values
+        ``A[i + r][q .. q + 3]`` of each row with one LD1RQW, which repeats
+        them in every 128-bit segment, and per step two vectors of B's row q;
+        each FMLA by element then multiplies a B vector by one of those A
+        values. That is R + 8 loads per 8R FMLA. Columns past N are masked by
+        predicates. M is static, so rows past the last multiple of R get one
+        block emitted for exactly the remaining rows.
+
+        Loop order: for each 2T-column panel and each K block of at most
+        _SVE_MATMUL_K_BLOCK steps, the B panel stays in L1 while every row
+        block of A streams past it. The first K block starts the accumulators
+        from +0.0 and later ones reload them from C. Storing and reloading an
+        FP32 value is exact, so each output is still the K-ordered chain of
+        fused multiply-adds.
+        """
+        m, n, k = lhs.rows, rhs.cols, lhs.cols
+        rows, k_block = _SVE_MATMUL_ROWS, _SVE_MATMUL_K_BLOCK
+        full_rows = m - m % rows
+        lines = [
+            "#include <arm_sve.h>",
+            "#include <stdint.h>",
+            "",
+            f"int {self.symbol}({params}) {{",
+            "    const uint64_t t = svcntw();  // FP32 lanes per SVE vector",
+            "    const svbool_t all = svptrue_b32();",
+            f"    for (uint64_t j = 0; j < {n}; j += 2 * t) {{",
+            f"        const svbool_t pn0 = svwhilelt_b32_u64(j, {n});",
+            f"        const svbool_t pn1 = svwhilelt_b32_u64(j + t, {n});",
+            "        // A right half starting at or past N has an all-false predicate;",
+            "        // address it at j so no pointer leaves the B and C windows.",
+            f"        const uint64_t j1 = j + t < {n} ? j + t : j;",
+            f"        for (uint64_t q0 = 0; q0 < {k}; q0 += {k_block}) {{",
+            f"            const uint64_t q1 = q0 + {k_block} < {k} ? q0 + {k_block} : {k};",
+            "            const uint64_t q4 = q0 + (q1 - q0) / 4 * 4;  // end of the 4-step loop",
+        ]
+        if full_rows:
+            lines.append(f"            for (uint64_t i = 0; i < {full_rows}; i += {rows}) {{")
+            lines += self._sve_block(rows, lhs, rhs, out)
+            lines.append("            }")
+        if m % rows:
+            lines += ["            {", f"                const uint64_t i = {full_rows};"]
+            lines += self._sve_block(m % rows, lhs, rhs, out)
+            lines.append("            }")
+        return [*lines, "        }", "    }", "    return 0;", "}"]
+
+    @staticmethod
+    def _sve_block(count: int, lhs: _MatrixWindow, rhs: _MatrixWindow, out: _MatrixWindow) -> list[str]:
+        """Return the statements computing rows [i, i + count) x columns [j, j + 2T) for K steps [q0, q1).
+
+        ``acc<r>_0`` and ``acc<r>_1`` hold the left and right vector of row r.
+        Each FMLA adds one product to every lane, so the lanes of a row follow
+        their own outputs' K order exactly as the portable loop does.
+        """
+        rows = range(count)
+        a, b, c = lhs.pointer(), rhs.pointer(), out.pointer()
+        lda, ldb, ldc = lhs.leading_dim, rhs.leading_dim, out.leading_dim
+        accumulators = [f"acc{r}_{half}" for r in rows for half in (0, 1)]
+        body = [
+            *(f"const float* a{r} = {a} + (i + {r}) * {lda};" for r in rows),
+            *(f"float* c{r} = {c} + (i + {r}) * {ldc};" for r in rows),
+            f"svfloat32_t {', '.join(accumulators)};",
+            "if (q0 == 0) {",
+            *(f"    {acc} = svdup_n_f32(0.0f);" for acc in accumulators),
+            "} else {",
+            *(
+                line
+                for r in rows
+                for line in (
+                    f"    acc{r}_0 = svld1_f32(pn0, c{r} + j);",
+                    f"    acc{r}_1 = svld1_f32(pn1, c{r} + j1);",
+                )
+            ),
+            "}",
+            "uint64_t q = q0;",
+            "for (; q < q4; q += 4) {",
+            *(f"    const svfloat32_t aq{r} = svld1rq_f32(all, a{r} + q);" for r in rows),
+        ]
+        for step in range(4):
+            body += [
+                f"    const svfloat32_t b0_{step} = svld1_f32(pn0, {b} + (q + {step}) * {ldb} + j);",
+                f"    const svfloat32_t b1_{step} = svld1_f32(pn1, {b} + (q + {step}) * {ldb} + j1);",
+            ]
+            for r in rows:
+                body += [
+                    f"    acc{r}_0 = svmla_lane_f32(acc{r}_0, b0_{step}, aq{r}, {step});",
+                    f"    acc{r}_1 = svmla_lane_f32(acc{r}_1, b1_{step}, aq{r}, {step});",
+                ]
+        body += [
+            "}",
+            "for (; q < q1; ++q) {  // the last K block's steps past a multiple of 4",
+            f"    const svfloat32_t b0 = svld1_f32(pn0, {b} + q * {ldb} + j);",
+            f"    const svfloat32_t b1 = svld1_f32(pn1, {b} + q * {ldb} + j1);",
+        ]
+        for r in rows:
+            body += [
+                f"    acc{r}_0 = svmla_n_f32_x(all, acc{r}_0, b0, a{r}[q]);",
+                f"    acc{r}_1 = svmla_n_f32_x(all, acc{r}_1, b1, a{r}[q]);",
+            ]
+        body += [
+            "}",
+            *(
+                line
+                for r in rows
+                for line in (f"svst1_f32(pn0, c{r} + j, acc{r}_0);", f"svst1_f32(pn1, c{r} + j1, acc{r}_1);")
+            ),
+        ]
+        return [f"                {line}" for line in body]
 
     def _sme_kernel(
         self, params: str, lhs: _MatrixWindow, rhs: _MatrixWindow, out: _MatrixWindow
@@ -1547,7 +1825,7 @@ class _MatmulEmitter(_KernelEmitter):
         AArch64 compiles ``fmaf`` to an inline ``fmadd``, but a host without a
         fused multiply-add instruction (x86 before FMA3) calls libm's ``fmaf``,
         which a ``-Wl,-z,defs`` link would otherwise report as undefined. The
-        SME engine uses FMOPA and needs no libm.
+        SME and SVE engines use FMOPA and FMLA intrinsics and need no libm.
         """
         flags = list(self._target.link_flags)
         if self._engine == MATMUL_ENGINE_PORTABLE:

@@ -162,11 +162,21 @@ whole body fuses into one loop over `i < n`. Each tile is inlined as a C
 expression of `i`. This is valid because tiles are SSA values and every
 supported op is pure.
 
+A tile holds its window as it was when it was loaded, but the fused loop
+interleaves the stores with the reads. A load from a writable (`Out`/`InOut`)
+parameter is therefore read once per iteration into a local declared before any
+store to that tensor, so a store to the same element cannot change what later
+uses of the tile see. Stores to other tensors cannot change it either, because
+writable parameters must not overlap. Across iterations, a store window that starts `d` elements after
+a loaded window of the same tensor, with `0 < d < N`, would overwrite elements
+that later iterations still load, so it is rejected. Stores at the load's offset,
+before it, or at least `N` elements after it are accepted.
+
 | IR | C |
 | -- | - |
 | Parameter `pl.Tensor[[N], pl.FP32]` | `float* <name>` (the SSA suffix is removed; a name that clashes with a C keyword, a predefined macro such as `linux`, or a `<stdint.h>` name gets a numeric suffix) |
 | Parameter `pl.Scalar[pl.FP32]` (input) | `float <name>`, passed by value |
-| `tile.load(a, [off], [N], [N])` | `a[i + off]` |
+| `tile.load(a, [off], [N], [N])` | `a[i + off]`; for a writable `a`, a local `const float a_in = a[i + off];` declared before any store to `a` |
 | `tile.add` / `tile.sub` / `tile.mul` / `tile.div` | `+` / `-` / `*` / `/` |
 | `tile.adds` / `tile.subs` / `tile.muls` / `tile.divs` | `<t> + s` etc.; `s` is a scalar parameter or an FP32 constant |
 | `tile.relu(x)` | Inline helper returning `x < 0.0f ? 0.0f : x` |
@@ -327,6 +337,7 @@ on the CPU, working set, and operator, so measure it before selecting a target.
 | `row_sum_accumulators` | `64` | Independent reduction chains; powers of two 1–256; 1 preserves input order |
 | `row_sum_acc_dtype` | `"float64"` | Internal RowSum accumulation precision; also accepts `"float32"`; tensors remain FP32 |
 | `link_flags` | `()` | Tuple of extra driver flags placed after the source when the runtime links the library |
+| `matmul_engine` | `"auto"` | Matmul kernel: `"auto"` (SME when `march` enables it, else portable), `"sme"`, `"sve"` or `"portable"` |
 
 `SVETargetConfig.native()` sets `compiler="cc"`, `march="native"`, and
 `vector_bits=None`. It is intended for compiling and running on the same host.
@@ -358,7 +369,7 @@ non-streaming entry instead and reject `streaming=True`.
 | `prefetch_distance` | Optional bounded input-prefetch lookahead in FP32 elements |
 | `return_indices` | Parameter indices aliased by the IR return values, in order |
 | `operation` / `row_sum_accumulators` / `row_sum_acc_dtype` | `"row_sum"` marker, effective accumulator count, and internal precision |
-| `operation` / `engine` / `matmul` | `"matmul"` marker, `"sme"` or `"portable"`, and `m`/`n`/`k` with the parameter, offset and shape of the `lhs`, `rhs` and `out` windows |
+| `operation` / `engine` / `matmul` | `"matmul"` marker, `"sme"`, `"sve"` or `"portable"`, and `m`/`n`/`k` with the parameter, offset and shape of the `lhs`, `rhs` and `out` windows |
 
 ## Single-row RowSum
 
@@ -463,10 +474,13 @@ and its parameter's row stride, and leaves the rest of the output untouched.
 
 **Numerics.** Every output element is the K-ordered chain
 `acc = fmaf(a[i][q], b[q][j], acc)` for `q = 0 .. K-1`, starting from `acc = +0.0`.
-Both engines follow it exactly, so their results are bit-identical and do not
-depend on `-ffp-contract`. NaN results are the one exception: both engines
-produce a NaN, but `FMOPA` writes the default NaN, while `fmaf` (with Linux's
-default `FPCR.DN=0`) keeps an input NaN's payload and sign. The default NaN is
+Every engine follows it exactly, so their results are bit-identical and do not
+depend on `-ffp-contract`. NaN results are the one exception: every engine
+produces a NaN, but `FMOPA` writes the default NaN, while `fmaf` and `FMLA` (with
+Linux's default `FPCR.DN=0`) keep an input NaN's payload and sign. When more than
+one operand is NaN, which one propagates depends on the operand order, which the
+compiler may choose, so the SVE and portable engines may differ there as well.
+The default NaN is
 `0x7fc00000` under Linux's default `FPCR.AH=0`; a `FEAT_AFP` core running with
 `FPCR.AH=1` sets its sign bit.
 Subnormal, signed-zero, overflow and invalid-operation results agree bit for bit
@@ -476,7 +490,12 @@ compare with Torch using an error bound, or with the FMA chain bit for bit.
 | Engine | Selected when | Kernel |
 | ------ | ------------- | ------ |
 | `sme` | `march` enables SME, e.g. `SVETargetConfig.sme()` | `FMOPA` outer products accumulated in the four FP32 ZA tiles |
+| `sve` | `matmul_engine="sve"` with a `march` that names SVE | Register-blocked `FMLA` by element; vector-length agnostic with `vector_bits=None` |
 | `portable` | any other target (`native`, `armv8.2-a+sve`) | Row-by-row `fmaf` loop that the C compiler vectorizes along N |
+
+`matmul_engine="auto"`, the default, picks `sme` or `portable` as the table
+says and never `sve`, which is used only when named. Any engine can be named:
+`"sme"` needs an SME-enabled `march`, and `"sve"` a `march` that names SVE.
 
 The SME kernel computes one `2T x 2T` output block per pass, where `T = SVL / 32`.
 Each K step loads two A and two B vectors and issues four `FMOPA`s into
@@ -540,6 +559,47 @@ error, reported with a hint. Before every call the runtime requires Linux
 the calling thread; any SVL is accepted. `@pl.jit` CPU compilation uses the
 native target and therefore the portable engine.
 
+The SVE kernel keeps an output block of 8 rows by two vectors (`2T` columns,
+`T = VL / 32`) in 16 Z-register accumulators. Every four K steps it loads the four
+A values `A[i + r][q .. q + 3]` of each row with one `svld1rq_f32` (`LD1RQW`,
+repeated in every 128-bit segment) and, per step, two vectors of B's row; each
+`svmla_lane_f32` (`FMLA` by element) multiplies a B vector by one of those A
+values. K steps past a multiple of 4 multiply by a broadcast scalar. Column
+predicates mask everything beyond `N`; since `M` is static, rows past the last
+multiple of 8 get one block emitted for exactly the remaining rows. For each
+`2T`-column panel the kernel walks K in blocks of 256 steps, so the B panel stays
+in L1 while every row block of A streams past it; later K blocks reload the
+partial sums from C, which is exact. A and B are read in place, so the SVE entry
+allocates nothing and always returns 0. It reads the vector length with
+`svcntw()`, so with `vector_bits=None` one build serves every SVE length, such
+as the 256-bit Kunpeng 920F and the 512-bit LSKP cores:
+
+```c
+int mm_kernel(const float* restrict a, const float* restrict b, float* restrict c) {
+    const uint64_t t = svcntw();  // FP32 lanes per SVE vector
+    ...
+                for (; q < q4; q += 4) {
+                    const svfloat32_t aq0 = svld1rq_f32(all, a0 + q);
+                    ...
+                    const svfloat32_t b0_0 = svld1_f32(pn0, b + (q + 0) * 19 + j);
+                    const svfloat32_t b1_0 = svld1_f32(pn1, b + (q + 0) * 19 + j1);
+                    acc0_0 = svmla_lane_f32(acc0_0, b0_0, aq0, 0);
+                    acc0_1 = svmla_lane_f32(acc0_1, b1_0, aq0, 0);
+                    ...
+}
+```
+
+```python
+target = sve_codegen.SVETargetConfig(
+    compiler="/path/to/bisheng/bin/clang", vector_bits=None, matmul_engine="sve"
+)
+compiled = ir.compile(program, strategy=ir.OptimizationStrategy.CPUSVE, cpu_target=target)
+```
+
+GCC 10 or later and Clang both provide these SVE intrinsics. As for element-wise
+SVE kernels, the runtime requires Linux `HWCAP_SVE` before every call, and a
+thread vector length equal to `vector_bits` when that is fixed.
+
 Not supported yet: transposed operands (`a_trans`/`b_trans`, which lower to
 `tile.transpose_view`), `tile.matmul_acc`, batched matmul, element-wise ops
 before or after the matmul, scalar or non-2-D parameters, and non-FP32 data.
@@ -562,6 +622,8 @@ Unsupported IR raises `ValueError` that names the function and the construct:
 - control flow (`for`/`if`), non-FP32 or non-input scalar parameters, computed
   scalar expressions, and non-InCore functions
 - a load from a tensor that an earlier store in the same function wrote
+- a store window that starts inside a loaded window of the same tensor, after
+  the load's offset, because later iterations would load the stored values
 - two stores to one output at different, overlapping windows, because the fused
   loop would reorder them
 
@@ -581,4 +643,10 @@ the rejected forms, and the SME capability checks. The portable kernel runs on
 the host and must match the FP32 FMA chain bit for bit; an emulated reference
 (exact FP64 products, round-to-odd sums) supplies those bits. Setting
 `PYPTO_TEST_SME_CC` to an SME-capable Clang on an SME host also runs the SME
-kernel at SVLs of 128, 256 and 512 bits where the CPU offers them.
+kernel at SVLs of 128, 256 and 512 bits where the CPU offers them. On an SVE
+host, one vector-length-agnostic SVE kernel per shape runs at vector lengths of
+128, 256 and 512 bits where the CPU offers them, compiled with
+`PYPTO_TEST_SVE_CC` (default `cc`), and must match the FMA chain bit for bit;
+the thread running it touches no Torch kernel, which may assume the process's
+default length. On any AArch64 host whose compiler has the SVE intrinsics, the
+kernel's assembly must contain `FMLA` by element.
