@@ -409,16 +409,16 @@ SME 内核每轮计算一个 `2T x 2T` 的输出块，`T = SVL / 32`。每个 K 
 
 | 步骤 | 位置 | 内容 |
 | ---- | ---- | ---- |
-| 打包 A | 非流式入口 | `FMOPA` 需要 A 的列向量，而行主序的 A 中列元素有跨度，所以把 A 转置成按 K 排列、每块 `2T` 行的面板，超出 `M` 的行填零 |
-| 打包 B | 流式例程 | B 的一个列面板中相邻 K 步相隔一整行（N = 1024 时为 4 KiB），所以把 B 复制成按 K 排列、每块 `2T` 列的面板，超出 `N` 的列填零，放在 A 的面板之后 |
-| 乘法 | 流式例程 | K 按 256 步分块；块内 A 按四个行面板分块，该 K 块的每个 B 面板依次经过这些 A 面板。第一个 K 块从零开始累加 ZA，之后的 K 块把上一块写回的 C 行重新加载进 ZA |
+| 打包 A | 流式打包例程 | `FMOPA` 需要 A 的列向量，而行主序的 A 中列元素有跨度，所以把 A 转置成按 K 排列、每块 `2T` 行的面板，超出 `M` 的行填零。转置借助 ZA 完成：每 `T` 个 K 值一步，把面板的各行作为 `za0`、`za1` 的水平切片载入，再把每个垂直切片（`T` 行在一个 K 步上的值）连续写出 |
+| 打包 B | 流式乘法例程（`mm_sme_tiles`） | B 的一个列面板中相邻 K 步相隔一整行（N = 1024 时为 4 KiB），所以把 B 复制成按 K 排列、每块 `2T` 列的面板，超出 `N` 的列填零，放在 A 的面板之后 |
+| 乘法 | 流式乘法例程 | K 按 256 步分块；块内 A 按四个行面板分块，该 K 块的每个 B 面板依次经过这些 A 面板。第一个 K 块从零开始累加 ZA，之后的 K 块把上一块写回的 C 行重新加载进 ZA |
 
 FP32 值写出再读回是精确的，所以 K 分块后每个输出仍是按 K 顺序的融合乘加链。SVL 为 512 时，一个打包面板在
 每个 K 块中占 32 KiB，正在使用的 A、B 面板共 64 KiB，放得进 L2，但超过目前测过的 SME 核的 32 KiB L1D。工作区（先 A 后 B，各自补齐到整面板）大小取决于运行时的 SVL，
 入口用 `svcntsw()` 读取；同一份产物适用于任意 SVL。工作区按 64 字节对齐，并在调用之间保存在文件作用域的槽位中：
 调用取出缓存的块，若容量足够就直接使用，否则另行分配；最后归还的调用保留它的块。并发调用各用各的块。
-每个内核库至多有一个块在调用结束后保留，直到进程退出。流式例程带有 `__arm_locally_streaming __arm_new("za")`：
-它保持普通 C 调用约定，由编译器在函数体前后切换流式模式并启用 ZA。
+每个内核库至多有一个块在调用结束后保留，直到进程退出。两个流式例程都带有 `__arm_locally_streaming __arm_new("za")`：
+各自保持普通 C 调用约定，由编译器在函数体前后切换流式模式并启用 ZA。
 
 ```c
 __arm_new("za") __arm_locally_streaming
@@ -442,7 +442,7 @@ static __attribute__((noinline)) void mm_sme_tiles(float* ap, const float* b, fl
 
 int mm_kernel(const float* restrict a, const float* restrict b, float* restrict c) {
     const uint64_t panel = 2 * svcntsw();
-    ...  // take the workspace, pack A, call mm_sme_tiles, give the workspace back
+    ...  // take the workspace, call mm_sme_pack_a and mm_sme_tiles, give the workspace back
 }
 ```
 
@@ -460,8 +460,8 @@ compiled(a, b, c)
 
 `SVETargetConfig.sme()` 设置 `march="armv8.2-a+sme"`、`vector_bits=None` 和
 `link_flags=("--rtlib=compiler-rt", "-Wl,-z,defs")`。非流式代码保持基线指令集，入口不需要非流式 SVE。
-SME 矩阵乘法拒绝固定的 `vector_bits`：Clang 也会把 `-msve-vector-bits` 用于流式代码，FMOPA 循环会假定
-这一 SVL，而入口按 CPU 报告的 SVL 打包 A。
+SME 矩阵乘法拒绝固定的 `vector_bits`：Clang 也会把 `-msve-vector-bits` 用于流式代码，流式例程会假定
+这一 SVL，而入口按 CPU 报告的 SVL 确定工作区大小。
 编译器会调用 SME ABI 支持函数 `__arm_tpidr2_save` 和 `__arm_get_current_vg`，GCC 14 之前的 libgcc
 不提供它们；`-z defs` 让缺失的函数在构建时报错，并附带提示。每次调用前，运行时要求 Linux 报告
 `HWCAP2_SME` 和 `HWCAP2_SME_F32F32`，且调用线程的 `prctl(PR_SME_GET_VL)` 成功；不限定 SVL 取值。

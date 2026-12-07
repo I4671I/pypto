@@ -504,9 +504,9 @@ everything beyond `M` and `N`, so every positive shape uses the same loops.
 
 | Step | Where | What |
 | ---- | ----- | ---- |
-| Pack A | non-streaming entry | `FMOPA` takes A column vectors, which a row-major A stores with a stride, so A is transposed into K-major panels of `2T` rows, zero past `M` |
-| Pack B | streaming routine | consecutive K steps of a B column panel are a row stride apart (4 KiB at N = 1024), so B is copied into K-major panels of `2T` columns, zero past `N`, after A's |
-| Multiply | streaming routine | K in blocks of 256 steps; within one, A in blocks of four row panels, which every B panel of the block passes in turn. The first K block starts ZA from zero, later ones load the C rows the previous block stored back into ZA |
+| Pack A | streaming pack routine | `FMOPA` takes A column vectors, which a row-major A stores with a stride, so A is transposed into K-major panels of `2T` rows, zero past `M`. The transposition goes through ZA: for each step of `T` K values the panel's rows are loaded as horizontal slices of `za0` and `za1`, and each vertical slice, one K step of `T` rows, is stored as a contiguous run |
+| Pack B | streaming multiply routine (`mm_sme_tiles`) | consecutive K steps of a B column panel are a row stride apart (4 KiB at N = 1024), so B is copied into K-major panels of `2T` columns, zero past `N`, after A's |
+| Multiply | streaming multiply routine | K in blocks of 256 steps; within one, A in blocks of four row panels, which every B panel of the block passes in turn. The first K block starts ZA from zero, later ones load the C rows the previous block stored back into ZA |
 
 Storing an FP32 value and loading it back is exact, so the K blocks keep every
 output the K-ordered chain of fused multiply-adds. At SVL 512 a packed panel
@@ -517,8 +517,8 @@ padded to whole panels) depends on the run-time SVL, which the entry reads with
 calls in a file-scope slot: a call takes the cached block when it is large
 enough and otherwise allocates one, and the call that returns its block last
 keeps it. Concurrent calls each get their own block. At most one block per
-kernel library outlives a call, until the process exits. The streaming routine
-is `__arm_locally_streaming __arm_new("za")`: it keeps the ordinary C calling
+kernel library outlives a call, until the process exits. Both streaming routines
+are `__arm_locally_streaming __arm_new("za")`: each keeps the ordinary C calling
 convention, and the compiler enters streaming mode and enables ZA around its
 body.
 
@@ -544,7 +544,7 @@ static __attribute__((noinline)) void mm_sme_tiles(float* ap, const float* b, fl
 
 int mm_kernel(const float* restrict a, const float* restrict b, float* restrict c) {
     const uint64_t panel = 2 * svcntsw();
-    ...  // take the workspace, pack A, call mm_sme_tiles, give the workspace back
+    ...  // take the workspace, call mm_sme_pack_a and mm_sme_tiles, give the workspace back
 }
 ```
 
@@ -566,8 +566,8 @@ compiled(a, b, c)
 `link_flags=("--rtlib=compiler-rt", "-Wl,-z,defs")`. Non-streaming code keeps the
 baseline ISA, so the entry does not need non-streaming SVE. A fixed `vector_bits`
 is rejected for SME matmul: Clang applies `-msve-vector-bits` to streaming code as
-well, so the FMOPA loop would assume that SVL while the entry packs A for the SVL
-the CPU reports. The compiler calls
+well, so the streaming routines would assume that SVL while the entry sizes the
+workspace for the SVL the CPU reports. The compiler calls
 the SME ABI routines `__arm_tpidr2_save` and `__arm_get_current_vg`, which a
 libgcc older than GCC 14 lacks; `-z defs` turns a missing routine into a build
 error, reported with a hint. Before every call the runtime requires Linux

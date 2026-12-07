@@ -134,10 +134,6 @@ _MAX_SME_PANEL_ROWS = 2 * 2048 // 32
 # Byte counts the generated kernels compute in uint64_t arithmetic must stay
 # far below 2**64; this also keeps every element offset a valid int64.
 _MAX_MATMUL_BYTES = 2**62
-# Columns of A (the K dimension) transposed per packing step. One step of a
-# row panel writes at most 128 x 64 FP32 values (32 KiB), which stays in L1, so
-# the strided writes of the transposition do not evict each other.
-_MATMUL_PACK_K_BLOCK = 64
 # K steps per SME block. One K block of a packed panel, 2T rows (A) or columns
 # (B) by this many K steps, is 32 KiB at SVL 512. The A and B panels in use
 # (64 KiB) fit in L2 but not in the 32 KiB L1D of the SME cores tested so far;
@@ -1245,9 +1241,7 @@ class _MatrixWindow:
 
 # Identifiers the matmul kernel bodies declare or call. A parameter with one of
 # these names would shadow it inside the entry function, so it is renamed.
-_MATMUL_IDENTIFIERS = frozenset(
-    "i j q r i0 q0 q1 panel padded_rows ap ap_panel a_row a_iq b_row c_row svcntsw fmaf".split()
-)
+_MATMUL_IDENTIFIERS = frozenset("i j q panel padded_rows ap a_row a_iq b_row c_row svcntsw fmaf".split())
 
 
 def _sve_matmul_identifiers() -> frozenset[str]:
@@ -1339,6 +1333,10 @@ class _MatmulEmitter(_KernelEmitter):
     def _tiles_symbol(self) -> str:
         return f"{self._func.name}_sme_tiles"
 
+    @property
+    def _pack_symbol(self) -> str:
+        return f"{self._func.name}_sme_pack_a"
+
     def _reserved_identifiers(self) -> set[str]:
         # The SVE kernel's locals are reserved only for that engine, so the
         # parameter names of SME and portable kernels stay as they were.
@@ -1351,7 +1349,14 @@ class _MatmulEmitter(_KernelEmitter):
             # live outside the entry, where a parameter name cannot hide them.
             _cache, take, give = self._workspace_symbols
             engine_names = frozenset(["padded_cols", take, give])
-        return {*_MATMUL_IDENTIFIERS, *engine_names, *_MATMUL_HEADER_MACROS, self._tiles_symbol, *_C_RESERVED}
+        return {
+            *_MATMUL_IDENTIFIERS,
+            *engine_names,
+            *_MATMUL_HEADER_MACROS,
+            self._tiles_symbol,
+            self._pack_symbol,
+            *_C_RESERVED,
+        }
 
     def _parameter_shape(self, param_type: _ir_core.TensorType, name: str) -> list[int]:
         dims = list(param_type.shape)
@@ -1523,8 +1528,9 @@ class _MatmulEmitter(_KernelEmitter):
         if self._target.loop_block_size or self._target.prefetch_distance:
             raise self._error("matmul does not support the element-wise blocking/prefetch options")
         # Clang applies -msve-vector-bits to streaming functions too, so the
-        # FMOPA loop could assume that length while the entry packs A for the
-        # streaming length the CPU reports; nothing ties the two together.
+        # streaming routines could assume that length while the entry sizes the
+        # workspace for the streaming length the CPU reports; nothing ties the
+        # two together.
         # link_flags reach the same compiler invocation, so they must not fix
         # the length either; "=scalable" restates Clang's agnostic default.
         width_flags = [
@@ -1770,7 +1776,7 @@ class _MatmulEmitter(_KernelEmitter):
     def _sme_kernel(
         self, params: str, lhs: _MatrixWindow, rhs: _MatrixWindow, out: _MatrixWindow
     ) -> list[str]:
-        """Return a packing entry plus a streaming routine that packs B and multiplies.
+        """Return the entry and its two streaming routines: one packs A, the other packs B and multiplies.
 
         Let T = SVL / 32 FP32 lanes and P = 2T. One pass of the inner loop
         computes a P x P output block in the four FP32 ZA tiles (za0/za1: rows
@@ -1780,11 +1786,20 @@ class _MatmulEmitter(_KernelEmitter):
         past M and N, so every positive shape uses the same loops.
 
         Packing. FMOPA needs column vectors of A, which a row-major A stores
-        with a stride, so the non-streaming entry transposes A into K-major
-        panels of P rows: ap[i0 * K + q * P + r] = A[i0 + r][q], zero past M.
+        with a stride, so A is transposed into K-major panels of P rows:
+        ap[i0 * K + q * P + r] = A[i0 + r][q], zero past M. A second streaming
+        routine does this through ZA, which can be written by rows and read by
+        columns: for each step of T K values it loads the panel's 2T rows as
+        horizontal slices of tiles 0 and 1, then stores vertical slice c of
+        each tile, the T values of K step q0 + c, so the two slices form the
+        panel's contiguous run of 2T values for that step. Only the K steps
+        below K are stored. This replaces a scalar loop of one load and one
+        strided store per element in the entry; with that loop, the entry spent
+        29-52% of its time outside the multiply routine at 128^3-512^3 on
+        SVL 512, mostly in the loop.
         A segment of a B row is contiguous, but consecutive K steps are a row
         stride apart (4 KiB at N = 1024), so a full-K pass over one column
-        panel reads memory with a large stride. The streaming routine therefore
+        panel reads memory with a large stride. The multiply routine therefore
         first copies B into K-major panels of P columns after A's:
         bp[j0 * K + q * P + c] = B[q][j0 + c],
         zero past N. Every load of the multiply loop is then a full vector, and
@@ -1799,15 +1814,16 @@ class _MatmulEmitter(_KernelEmitter):
 
         The workspace (padded A, then padded B) depends on SVL, which the entry
         reads with RDSVL (``svcntsw``, valid outside streaming mode); it is
-        64-byte aligned and kept between calls (see _sme_workspace). The routine
-        is ``__arm_locally_streaming`` and ``__arm_new("za")``: it keeps the
+        64-byte aligned and kept between calls (see _sme_workspace). The multiply
+        routine is ``__arm_locally_streaming`` and ``__arm_new("za")``: it keeps the
         ordinary C calling convention, and the compiler emits SMSTART and SMSTOP
         around its body and owns ZA for its duration (committing any caller's
-        lazily saved ZA first). Keeping the entry non-streaming lets the
-        allocation and the scalar transposition run as ordinary code.
+        lazily saved ZA first). The packing routine has the same attributes;
+        each of the two calls switches streaming mode on and off once. Keeping
+        the entry non-streaming lets the allocation run as ordinary code.
         """
         m, n, k = lhs.rows, rhs.cols, lhs.cols
-        ldb, ldc, kb = rhs.leading_dim, out.leading_dim, _MATMUL_PACK_K_BLOCK
+        lda, ldb, ldc = lhs.leading_dim, rhs.leading_dim, out.leading_dim
         k_block, row_panels = _SME_MATMUL_K_BLOCK, _SME_MATMUL_ROW_PANELS
         _, take, give = self._workspace_symbols
         return [
@@ -1816,7 +1832,43 @@ class _MatmulEmitter(_KernelEmitter):
             "#include <stdlib.h>",
             "",
             *self._sme_workspace(),
-            "// ap: the workspace, with A packed by the entry; b, c: origins of the B and C windows.",
+            "// a: origin of the A window; ap: the workspace, whose A panels this fills.",
+            '__arm_new("za") __arm_locally_streaming',
+            f"static __attribute__((noinline)) void {self._pack_symbol}(const float* a, float* ap) {{",
+            "    const uint64_t t = svcntw();  // FP32 lanes per streaming vector",
+            "    const uint64_t panel = 2 * t;",
+            "    const svbool_t all = svptrue_b32();",
+            f"    for (uint64_t i0 = 0; i0 < {m}; i0 += panel) {{",
+            f"        float* ap_panel = ap + i0 * {k};",
+            f"        for (uint64_t q0 = 0; q0 < {k}; q0 += t) {{",
+            "            // Rows i0 + r enter tile 0 and rows i0 + t + r tile 1, K values q0 to q0 + t.",
+            "            // A predicated-off lane is loaded as +0.0, which pads past K and, for a",
+            "            // row at or past M (addressed at row 0 so no pointer leaves the window),",
+            "            // past M.",
+            f"            const svbool_t pk = svwhilelt_b32_u64(q0, {k});",
+            "            for (uint64_t r = 0; r < t; ++r) {",
+            "                const uint64_t i = i0 + r;",
+            "                const uint64_t i1 = i + t;",
+            (
+                f"                svld1_hor_za32(0, (uint32_t)r, i < {m} ? pk : svpfalse_b(),"
+                f" a + (i < {m} ? i : 0) * {lda} + q0);"
+            ),
+            (
+                f"                svld1_hor_za32(1, (uint32_t)r, i1 < {m} ? pk : svpfalse_b(),"
+                f" a + (i1 < {m} ? i1 : 0) * {lda} + q0);"
+            ),
+            "            }",
+            "            // Vertical slice c of a tile holds K step q0 + c of its t rows.",
+            f"            const uint64_t steps = {k} - q0 < t ? {k} - q0 : t;",
+            "            for (uint64_t c = 0; c < steps; ++c) {",
+            "                svst1_ver_za32(0, (uint32_t)c, all, ap_panel + (q0 + c) * panel);",
+            "                svst1_ver_za32(1, (uint32_t)c, all, ap_panel + (q0 + c) * panel + t);",
+            "            }",
+            "        }",
+            "    }",
+            "}",
+            "",
+            "// ap: the workspace, with A packed by the pack routine; b, c: origins of the B and C windows.",
             '__arm_new("za") __arm_locally_streaming',
             f"static __attribute__((noinline)) void {self._tiles_symbol}("
             "float* ap, const float* b, float* c) {",
@@ -1903,26 +1955,7 @@ class _MatmulEmitter(_KernelEmitter):
             "    if (ap == NULL) {",
             "        return 1;",
             "    }",
-            f"    // Transpose A in steps of {kb} columns so one step of a panel stays in L1.",
-            "    for (uint64_t i0 = 0; i0 < padded_rows; i0 += panel) {",
-            f"        float* ap_panel = ap + i0 * {k};",
-            f"        for (uint64_t q0 = 0; q0 < {k}; q0 += {kb}) {{",
-            f"            const uint64_t q1 = q0 + {kb} < {k} ? q0 + {kb} : {k};",
-            "            for (uint64_t r = 0; r < panel; ++r) {",
-            "                const uint64_t i = i0 + r;",
-            f"                if (i < {m}) {{",
-            f"                    const float* a_row = {lhs.pointer()} + i * {lhs.leading_dim};",
-            "                    for (uint64_t q = q0; q < q1; ++q) {",
-            "                        ap_panel[q * panel + r] = a_row[q];",
-            "                    }",
-            "                } else {",
-            "                    for (uint64_t q = q0; q < q1; ++q) {",
-            "                        ap_panel[q * panel + r] = 0.0f;",
-            "                    }",
-            "                }",
-            "            }",
-            "        }",
-            "    }",
+            f"    {self._pack_symbol}({lhs.pointer()}, ap);",
             f"    {self._tiles_symbol}(ap, {rhs.pointer()}, {out.pointer()});",
             f"    {give}(ap);",
             "    return 0;",

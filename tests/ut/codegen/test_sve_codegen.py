@@ -2149,7 +2149,22 @@ def test_matmul_sme_codegen_and_config():
     for tile, rows, cols, lhs, rhs in [(0, 0, 0, 0, 0), (1, 0, 1, 0, 1), (2, 1, 0, 1, 0), (3, 1, 1, 1, 1)]:
         assert f"svmopa_za32_f32_m({tile}, pm{rows}, pn{cols}, a{lhs}, b{rhs});" in source
     assert "const uint64_t panel = 2 * svcntsw();" in source  # SVL is read at run time
-    assert "ap_panel[q * panel + r] = a_row[q];" in source
+    # A is transposed through ZA: rows go in as horizontal slices of tiles 0
+    # and 1, and each vertical slice (one K step) is stored to the panel.
+    # Rows past M (13) load with an all-false predicate, which writes +0.0.
+    assert (
+        "svld1_hor_za32(0, (uint32_t)r, i < 13 ? pk : svpfalse_b(), a + (i < 13 ? i : 0) * 7 + q0);" in source
+    )
+    assert "svst1_ver_za32(0, (uint32_t)c, all, ap_panel + (q0 + c) * panel);" in source
+    assert "svst1_ver_za32(1, (uint32_t)c, all, ap_panel + (q0 + c) * panel + t);" in source
+    # Only K steps below K are stored: the panel holds K steps, so storing all
+    # T slices of the last step would run past it (at M = K = N = 1 and SVL 512
+    # the workspace has 64 floats and the stores would reach float 512).
+    assert "const uint64_t steps = 7 - q0 < t ? 7 - q0 : t;" in source
+    assert "for (uint64_t c = 0; c < steps; ++c) {" in source
+    # The pack routine and the multiply routine each own ZA and stream.
+    assert source.count('__arm_new("za") __arm_locally_streaming') == 2
+    assert "mm_sme_pack_a(a, ap);" in source
     assert "mm_sme_tiles(ap, b, c);" in source
     assert "// Returns 0, or 1 when the workspace cannot be allocated." in source
     assert config["operation"] == "matmul"
@@ -2219,7 +2234,9 @@ def test_matmul_windows_use_offsets_and_leading_dimensions():
     sme = sve_codegen.generate(_lower(_windowed_matmul()), sve_codegen.SVETargetConfig.sme())
     source = sme["kernels/sve/window_mm.c"]
     # Window origins: A 3 * 12 + 2, B 1 * 40 + 5, C 4 * 50 + 6.
-    assert "const float* a_row = a + 38 + i * 12;" in source
+    # The pack routine gets the A window origin and steps rows by A's leading dimension.
+    assert "window_mm_sme_pack_a(a + 38, ap);" in source
+    assert "a + (i1 < 13 ? i1 : 0) * 12 + q0);" in source
     assert "window_mm_sme_tiles(ap, b + 45, c + 206);" in source
     assert "svld1_f32(pn0, b + q * 40 + j)" in source
     assert "svst1_hor_za32(0, r, pn0, c + (i + r) * 50 + j);" in source
@@ -2272,6 +2289,23 @@ def test_matmul_parameter_names_avoid_kernel_identifiers():
     assert "float* ap = mm_sme_take((padded_rows + padded_cols) * 3);" in source
     assert "mm_sme_tiles(ap, mm_sme_take_1, mm_sme_give_1);" in source
     assert "mm_sme_give(ap);" in source
+
+    # The entry calls the streaming routine that packs A, too.
+    @pl.program
+    class PackClash:
+        @pl.function(type=pl.FunctionType.InCore)
+        def mm(
+            self,
+            mm_sme_pack_a: pl.Tensor[[4, 3], pl.FP32],
+            b: pl.Tensor[[3, 5], pl.FP32],
+            c: pl.Out[pl.Tensor[[4, 5], pl.FP32]],
+        ) -> pl.Tensor[[4, 5], pl.FP32]:
+            c = pl.tensor.assemble(c, pl.matmul(mm_sme_pack_a, b), [0, 0])
+            return c
+
+    source = sve_codegen.generate(_lower(PackClash), sve_codegen.SVETargetConfig.sme())["kernels/sve/mm.c"]
+    assert "const float* restrict mm_sme_pack_a_1" in source
+    assert "mm_sme_pack_a(mm_sme_pack_a_1, ap);" in source
 
 
 def test_matmul_parameter_names_avoid_header_macros():
@@ -2880,7 +2914,7 @@ def test_matmul_rejects_unsupported_forms(body, message):
         (sve_codegen.SVETargetConfig(march="armv8.2-a+sme", streaming=True), "streaming mode internally"),
         (sve_codegen.SVETargetConfig(loop_block_size=128), "blocking/prefetch"),
         # Clang would fix the streaming vector length at 512 bits as well, while
-        # the entry packs A for whatever SVL the CPU reports.
+        # the entry sizes the workspace for whatever SVL the CPU reports.
         (
             sve_codegen.SVETargetConfig(march="armv8.2-a+sve+sme", vector_bits=512),
             "vector-length-agnostic",
