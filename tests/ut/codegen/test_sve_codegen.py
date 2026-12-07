@@ -3104,6 +3104,87 @@ def test_matmul_sme_executes_bit_exact_at_each_svl(tmp_path, svl_bits):
     _run_with_svl(svl_bits // 8, check)
 
 
+def _windowed_blocked_matmul():
+    """C[4:137, 6:76] = A[3:136, 2:302] @ B[1:301, 5:75]: K spans two SME K blocks."""
+
+    @pl.program
+    class WindowedBlockedMatmul:
+        @pl.function(type=pl.FunctionType.InCore)
+        def window_mm(
+            self,
+            a: pl.Tensor[[150, 310], pl.FP32],
+            b: pl.Tensor[[305, 90], pl.FP32],
+            c: pl.Out[pl.Tensor[[140, 80], pl.FP32]],
+        ) -> pl.Tensor[[140, 80], pl.FP32]:
+            x = pl.load(a, [3, 2], [133, 300])
+            y = pl.load(b, [1, 5], [300, 70])
+            c = pl.store(pl.matmul(x, y), [4, 6], c)
+            return c
+
+    return WindowedBlockedMatmul
+
+
+@pytest.mark.skipif(_sme_test_compiler() is None, reason="needs an SME host and PYPTO_TEST_SME_CC")
+@pytest.mark.parametrize("svl_bits", [128, 256, 512])
+def test_matmul_sme_blocked_shapes_execute_bit_exact(tmp_path, svl_bits):
+    """Shapes past the SME K block (256 steps) and the row block (4 panels of 2T rows).
+
+    A later K block loads the C rows the previous one stored back into ZA, so a
+    wrong reload offset, a missed tail row or a reload of the first block's
+    uninitialized C (the output starts as NaN) changes the bits. With T = SVL /
+    32, a row block is 32, 64 or 128 rows: M = 130 and 129 leave a partial row
+    block at every SVL, and the windowed case reloads through C's leading
+    dimension and offset. Each program runs twice, so the second call takes
+    the workspace the first one cached.
+    """
+    compiler = _sme_test_compiler()
+    assert compiler is not None
+    target = sve_codegen.SVETargetConfig.sme(compiler)
+    # K = 257: one tail step in the second block; 513: three blocks; 1000: four.
+    shapes = [(130, 257, 37), (70, 513, 65), (129, 300, 1), (1, 1000, 3)]
+    programs = [_compile_cpu(_matmul(*shape), tmp_path / f"mm{i}", target) for i, shape in enumerate(shapes)]
+    window = _compile_cpu(_windowed_blocked_matmul(), tmp_path / "window", target)
+
+    def check() -> None:
+        for (m, k, n), compiled in zip(shapes, programs):
+            assert isinstance(compiled, cpu_program.CPUCompiledProgram)
+            assert compiled._config["engine"] == sve_codegen.MATMUL_ENGINE_SME
+            generator = torch.Generator().manual_seed(m * 1000 + k * 10 + n)
+            a, b = torch.randn(m, k, generator=generator), torch.randn(k, n, generator=generator)
+            for _ in range(2):
+                _check_matmul_result(compiled, a, b)
+        generator = torch.Generator().manual_seed(7)
+        a, b = torch.randn(150, 310, generator=generator), torch.randn(305, 90, generator=generator)
+        expected = torch.full((140, 80), -7.0)
+        expected[4:137, 6:76] = torch.from_numpy(
+            _matmul_reference(a[3:136, 2:302].numpy(), b[1:301, 5:75].numpy())
+        )
+        for _ in range(2):
+            c = torch.full((140, 80), -7.0)
+            window(a, b, c)
+            assert torch.equal(_bits(c), _bits(expected))
+
+    _run_with_svl(svl_bits // 8, check)
+
+
+@pytest.mark.skipif(_sme_test_compiler() is None, reason="needs an SME host and PYPTO_TEST_SME_CC")
+def test_matmul_sme_workspace_follows_svl_changes(tmp_path):
+    """One library called at 128, 512, 128 and 256 bits keeps its results exact.
+
+    The kernel keeps its packing workspace between calls. Its size depends on
+    SVL (M = 33 pads to 40 rows at 128 bits and to 64 at 512), so a call at a
+    longer SVL than the cached block was sized for must not reuse that block.
+    An SVL the CPU does not offer skips the test.
+    """
+    compiler = _sme_test_compiler()
+    assert compiler is not None
+    compiled = _compile_cpu(_matmul(33, 300, 47), tmp_path, sve_codegen.SVETargetConfig.sme(compiler))
+    generator = torch.Generator().manual_seed(33)
+    a, b = torch.randn(33, 300, generator=generator), torch.randn(300, 47, generator=generator)
+    for svl_bits in (128, 512, 128, 256):
+        _run_with_svl(svl_bits // 8, lambda: _check_matmul_result(compiled, a, b))
+
+
 def _sve_test_compiler() -> str | None:
     """Return the C compiler for SVE execution tests when this Linux host has SVE."""
     compiler = _sve_intrinsics_compiler()

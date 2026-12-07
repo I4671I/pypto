@@ -138,6 +138,15 @@ _MAX_MATMUL_BYTES = 2**62
 # row panel writes at most 128 x 64 FP32 values (32 KiB), which stays in L1, so
 # the strided writes of the transposition do not evict each other.
 _MATMUL_PACK_K_BLOCK = 64
+# K steps per SME block. A packed panel holds this many K steps of 2T rows (A)
+# or columns (B): 32 KiB at SVL 512. The A and B panels in use (64 KiB) fit in
+# L2 but not in the 32 KiB L1D of the SME cores tested so far; the value is not
+# tuned. After each K block the routine stores C, and the next block loads it
+# back into ZA.
+_SME_MATMUL_K_BLOCK = 256
+# A row panels per SME row block: at SVL 512, 4 x 32 KiB of packed A per K
+# block, which stays in L2 while every B panel of the K block passes it.
+_SME_MATMUL_ROW_PANELS = 4
 
 # Names the kernel body itself uses; parameters must not shadow them.
 _LOOP_INDEX = "i"
@@ -1333,9 +1342,12 @@ class _MatmulEmitter(_KernelEmitter):
     def _reserved_identifiers(self) -> set[str]:
         # The SVE kernel's locals are reserved only for that engine, so the
         # parameter names of SME and portable kernels stay as they were.
-        engine_names: frozenset[str] = (
-            _SVE_MATMUL_IDENTIFIERS if self._engine == MATMUL_ENGINE_SVE else frozenset()
-        )
+        engine_names: frozenset[str] = frozenset()
+        if self._engine == MATMUL_ENGINE_SVE:
+            engine_names = _SVE_MATMUL_IDENTIFIERS
+        elif self._engine == MATMUL_ENGINE_SME:
+            # The entry's other local, its allocator and the file-scope workspace cache.
+            engine_names = frozenset(["padded_cols", "aligned_alloc", *self._workspace_symbols])
         return {*_MATMUL_IDENTIFIERS, *engine_names, *_MATMUL_HEADER_MACROS, self._tiles_symbol, *_C_RESERVED}
 
     def _parameter_shape(self, param_type: _ir_core.TensorType, name: str) -> list[int]:
@@ -1529,15 +1541,15 @@ class _MatmulEmitter(_KernelEmitter):
         self._operands = self._parse()
         lhs, rhs, out = self._operands
         m, n, k = lhs.rows, rhs.cols, lhs.cols
-        # The SME workspace holds A padded to whole row panels.
-        if (m + _MAX_SME_PANEL_ROWS) * k * 4 >= _MAX_MATMUL_BYTES:
+        # The SME workspace holds A and B padded to whole row and column panels.
+        if (m + n + 2 * _MAX_SME_PANEL_ROWS) * k * 4 >= _MAX_MATMUL_BYTES:
             raise self._error(f"matmul of {m}x{k} and {k}x{n} is too large")
         params = ", ".join(
             f"{'const ' if direction == _ir_core.ParamDirection.In else ''}float* restrict "
             f"{self._param_names[param.unique_id]}"
             for param, direction in zip(self._func.params, self._func.param_directions)
         )
-        # Only the SME entry allocates (its packed-A workspace), so only it can fail.
+        # Only the SME entry allocates (its packing workspace), so only it can fail.
         status = (
             "// Returns 0, or 1 when the workspace cannot be allocated."
             if self._engine == MATMUL_ENGINE_SME
@@ -1710,86 +1722,181 @@ class _MatmulEmitter(_KernelEmitter):
         ]
         return [f"                {line}" for line in body]
 
+    @property
+    def _workspace_symbols(self) -> tuple[str, str, str]:
+        """File-scope names of the SME workspace cache and its take / give helpers."""
+        name = self._func.name
+        return f"{name}_sme_workspace", f"{name}_sme_take", f"{name}_sme_give"
+
+    def _sme_workspace(self) -> list[str]:
+        """Return the file-scope cache that keeps one packing workspace between calls.
+
+        A block is 64-byte aligned: its first 8 bytes hold its capacity in
+        floats and the floats start at byte 64. ``take`` empties the cache
+        atomically, so two threads never share a block: a call that finds the
+        cache empty (another thread holds the block) or too small allocates
+        its own, and ``give`` keeps the block returned last and frees the one
+        it displaces. At most one block per kernel library outlives a call; it
+        is released only when the process exits (unloading the library leaks
+        it). The __atomic builtins are GCC's and Clang's, so no header is needed.
+        """
+        cache, take, give = self._workspace_symbols
+        return [
+            f"static void* {cache};  // NULL, or a block: its capacity (uint64_t), then floats from byte 64",
+            "",
+            f"static float* {take}(uint64_t floats) {{",
+            f"    void* block = __atomic_exchange_n(&{cache}, NULL, __ATOMIC_ACQUIRE);",
+            "    if (block != NULL && *(const uint64_t*)block >= floats) {",
+            "        return (float*)((char*)block + 64);",
+            "    }",
+            "    free(block);",
+            "    block = aligned_alloc(64, (floats * sizeof(float) + 64 + 63) / 64 * 64);",
+            "    if (block == NULL) {",
+            "        return NULL;",
+            "    }",
+            "    *(uint64_t*)block = floats;",
+            "    return (float*)((char*)block + 64);",
+            "}",
+            "",
+            f"static void {give}(float* data) {{",
+            f"    free(__atomic_exchange_n(&{cache}, (void*)((char*)data - 64), __ATOMIC_ACQ_REL));",
+            "}",
+            "",
+        ]
+
     def _sme_kernel(
         self, params: str, lhs: _MatrixWindow, rhs: _MatrixWindow, out: _MatrixWindow
     ) -> list[str]:
-        """Return a packing entry plus a streaming FMOPA routine.
+        """Return a packing entry plus a streaming routine that packs B and multiplies.
 
-        Let T = SVL / 32 FP32 lanes. Each pass computes a 2T x 2T output block
-        in the four FP32 ZA tiles (za0/za1: rows [i, i+T), columns [j, j+T) and
-        [j+T, j+2T); za2/za3: rows [i+T, i+2T)): per step q it loads two A
-        vectors and two B vectors and issues four FMOPA outer products, one
-        load per FMOPA. Row and column predicates mask everything past M and N,
-        so every positive shape uses the same loop.
+        Let T = SVL / 32 FP32 lanes and P = 2T. One pass of the inner loop
+        computes a P x P output block in the four FP32 ZA tiles (za0/za1: rows
+        [i, i+T), columns [j, j+T) and [j+T, j+P); za2/za3: rows [i+T, i+P)):
+        per K step it loads two A and two B vectors and issues four FMOPA outer
+        products, one load per FMOPA. Row and column predicates mask everything
+        past M and N, so every positive shape uses the same loops.
 
-        FMOPA needs column vectors of A, which a row-major A stores with a
-        stride. The non-streaming entry therefore transposes A into K-major
-        panels of 2T rows: ap[i0 * K + q * 2T + r] = A[i0 + r][q], zero past M.
-        A panel's steps are then contiguous and every A load is full. The
-        workspace size depends on SVL, so the entry reads SVL with RDSVL
-        (``svcntsw``, valid outside streaming mode) and allocates it per call.
-        B and C keep their layout: a row of B or C is contiguous along N.
+        Packing. FMOPA needs column vectors of A, which a row-major A stores
+        with a stride, so the non-streaming entry transposes A into K-major
+        panels of P rows: ap[i0 * K + q * P + r] = A[i0 + r][q], zero past M.
+        A segment of a B row is contiguous, but consecutive K steps are a row
+        stride apart (4 KiB at N = 1024), so a full-K pass over one column
+        panel reads memory with a large stride. The streaming routine therefore
+        first copies B into K-major panels of P columns after A's:
+        bp[j0 * K + q * P + c] = B[q][j0 + c],
+        zero past N. Every load of the multiply loop is then a full vector, and
+        consecutive K steps are adjacent.
 
-        The routine is ``__arm_locally_streaming`` and ``__arm_new("za")``: it
-        keeps the ordinary C calling convention, and the compiler emits SMSTART
-        and SMSTOP around its body and owns ZA for its duration (committing any
-        caller's lazily saved ZA first). Keeping the entry non-streaming lets
-        malloc and the packing loop run as ordinary code.
+        Blocking. K is split into blocks of _SME_MATMUL_K_BLOCK steps and, within
+        one, A into blocks of _SME_MATMUL_ROW_PANELS row panels; every B panel
+        of the K block passes the A panels of a row block in turn. The first K
+        block starts ZA from +0.0 and later ones load the block's C rows back
+        into ZA. Storing and reloading an FP32 value is exact, so every output
+        is still the K-ordered chain of fused multiply-adds.
+
+        The workspace (padded A, then padded B) depends on SVL, which the entry
+        reads with RDSVL (``svcntsw``, valid outside streaming mode); it is
+        64-byte aligned and kept between calls (see _sme_workspace). The routine
+        is ``__arm_locally_streaming`` and ``__arm_new("za")``: it keeps the
+        ordinary C calling convention, and the compiler emits SMSTART and SMSTOP
+        around its body and owns ZA for its duration (committing any caller's
+        lazily saved ZA first). Keeping the entry non-streaming lets the
+        allocation and the scalar transposition run as ordinary code.
         """
         m, n, k = lhs.rows, rhs.cols, lhs.cols
         ldb, ldc, kb = rhs.leading_dim, out.leading_dim, _MATMUL_PACK_K_BLOCK
+        k_block, row_panels = _SME_MATMUL_K_BLOCK, _SME_MATMUL_ROW_PANELS
+        _, take, give = self._workspace_symbols
         return [
             "#include <arm_sme.h>",
             "#include <stdint.h>",
             "#include <stdlib.h>",
             "",
-            "// ap: A packed by the entry; b, c: origins of the B and C windows.",
+            *self._sme_workspace(),
+            "// ap: the workspace, with A packed by the entry; b, c: origins of the B and C windows.",
             '__arm_new("za") __arm_locally_streaming',
             f"static __attribute__((noinline)) void {self._tiles_symbol}("
-            "const float* ap, const float* b, float* c) {",
+            "float* ap, const float* b, float* c) {",
             "    const uint64_t t = svcntw();  // FP32 lanes per streaming vector",
             "    const uint64_t panel = 2 * t;",
             "    const svbool_t all = svptrue_b32();",
-            f"    for (uint64_t i = 0; i < {m}; i += panel) {{",
-            f"        const float* a_panel = ap + i * {k};",
-            f"        const svbool_t pm0 = svwhilelt_b32_u64(i, {m});",
-            f"        const svbool_t pm1 = svwhilelt_b32_u64(i + t, {m});",
-            f"        const uint64_t rows0 = {m} - i < t ? {m} - i : t;",
-            f"        const uint64_t rows1 = {m} - i > t ? ({m} - i - t < t ? {m} - i - t : t) : 0;",
-            f"        for (uint64_t j = 0; j < {n}; j += panel) {{",
-            f"            const svbool_t pn0 = svwhilelt_b32_u64(j, {n});",
-            f"            const svbool_t pn1 = svwhilelt_b32_u64(j + t, {n});",
-            "            // A right half starting at or past N has an all-false predicate;",
-            "            // address it at j so no pointer leaves the B and C windows.",
-            f"            const uint64_t j1 = j + t < {n} ? j + t : j;",
-            "            svzero_za();",
-            f"            for (uint64_t q = 0; q < {k}; ++q) {{",
-            "                const svfloat32_t a0 = svld1_f32(all, a_panel + q * panel);",
-            "                const svfloat32_t a1 = svld1_f32(all, a_panel + q * panel + t);",
-            f"                const svfloat32_t b0 = svld1_f32(pn0, b + q * {ldb} + j);",
-            f"                const svfloat32_t b1 = svld1_f32(pn1, b + q * {ldb} + j1);",
-            "                svmopa_za32_f32_m(0, pm0, pn0, a0, b0);",
-            "                svmopa_za32_f32_m(1, pm0, pn1, a0, b1);",
-            "                svmopa_za32_f32_m(2, pm1, pn0, a1, b0);",
-            "                svmopa_za32_f32_m(3, pm1, pn1, a1, b1);",
-            "            }",
-            "            for (uint64_t r = 0; r < rows0; ++r) {",
-            f"                svst1_hor_za32(0, r, pn0, c + (i + r) * {ldc} + j);",
-            f"                svst1_hor_za32(1, r, pn1, c + (i + r) * {ldc} + j1);",
-            "            }",
-            "            for (uint64_t r = 0; r < rows1; ++r) {",
-            f"                svst1_hor_za32(2, r, pn0, c + (i + t + r) * {ldc} + j);",
-            f"                svst1_hor_za32(3, r, pn1, c + (i + t + r) * {ldc} + j1);",
+            "    // B's column panels follow A's row panels in the workspace.",
+            f"    float* bp = ap + ({m} + panel - 1) / panel * panel * {k};",
+            f"    for (uint64_t j = 0; j < {n}; j += panel) {{",
+            f"        const svbool_t pn0 = svwhilelt_b32_u64(j, {n});",
+            f"        const svbool_t pn1 = svwhilelt_b32_u64(j + t, {n});",
+            "        // A right half starting at or past N has an all-false predicate;",
+            "        // address it at j so no pointer leaves the B window.",
+            f"        const uint64_t j1 = j + t < {n} ? j + t : j;",
+            f"        float* bp_panel = bp + j * {k};",
+            f"        for (uint64_t q = 0; q < {k}; ++q) {{",
+            f"            svst1_f32(all, bp_panel + q * panel, svld1_f32(pn0, b + q * {ldb} + j));",
+            f"            svst1_f32(all, bp_panel + q * panel + t, svld1_f32(pn1, b + q * {ldb} + j1));",
+            "        }",
+            "    }",
+            f"    for (uint64_t q0 = 0; q0 < {k}; q0 += {k_block}) {{",
+            f"        const uint64_t q1 = q0 + {k_block} < {k} ? q0 + {k_block} : {k};",
+            f"        for (uint64_t i0 = 0; i0 < {m}; i0 += {row_panels} * panel) {{",
+            (
+                f"            const uint64_t i1 = i0 + {row_panels} * panel < {m}"
+                f" ? i0 + {row_panels} * panel : {m};"
+            ),
+            f"            for (uint64_t j = 0; j < {n}; j += panel) {{",
+            f"                const svbool_t pn0 = svwhilelt_b32_u64(j, {n});",
+            f"                const svbool_t pn1 = svwhilelt_b32_u64(j + t, {n});",
+            f"                const uint64_t j1 = j + t < {n} ? j + t : j;  // stays in the C window",
+            f"                const float* b_panel = bp + j * {k};",
+            "                for (uint64_t i = i0; i < i1; i += panel) {",
+            f"                    const float* a_panel = ap + i * {k};",
+            f"                    const svbool_t pm0 = svwhilelt_b32_u64(i, {m});",
+            f"                    const svbool_t pm1 = svwhilelt_b32_u64(i + t, {m});",
+            f"                    const uint64_t rows0 = {m} - i < t ? {m} - i : t;",
+            (
+                f"                    const uint64_t rows1 = {m} - i > t"
+                f" ? ({m} - i - t < t ? {m} - i - t : t) : 0;"
+            ),
+            "                    if (q0 == 0) {",
+            "                        svzero_za();",
+            "                    } else {  // continue the chains the previous K block stored",
+            "                        for (uint64_t r = 0; r < rows0; ++r) {",
+            f"                            svld1_hor_za32(0, r, pn0, c + (i + r) * {ldc} + j);",
+            f"                            svld1_hor_za32(1, r, pn1, c + (i + r) * {ldc} + j1);",
+            "                        }",
+            "                        for (uint64_t r = 0; r < rows1; ++r) {",
+            f"                            svld1_hor_za32(2, r, pn0, c + (i + t + r) * {ldc} + j);",
+            f"                            svld1_hor_za32(3, r, pn1, c + (i + t + r) * {ldc} + j1);",
+            "                        }",
+            "                    }",
+            "                    for (uint64_t q = q0; q < q1; ++q) {",
+            "                        const svfloat32_t a0 = svld1_f32(all, a_panel + q * panel);",
+            "                        const svfloat32_t a1 = svld1_f32(all, a_panel + q * panel + t);",
+            "                        const svfloat32_t b0 = svld1_f32(all, b_panel + q * panel);",
+            "                        const svfloat32_t b1 = svld1_f32(all, b_panel + q * panel + t);",
+            "                        svmopa_za32_f32_m(0, pm0, pn0, a0, b0);",
+            "                        svmopa_za32_f32_m(1, pm0, pn1, a0, b1);",
+            "                        svmopa_za32_f32_m(2, pm1, pn0, a1, b0);",
+            "                        svmopa_za32_f32_m(3, pm1, pn1, a1, b1);",
+            "                    }",
+            "                    for (uint64_t r = 0; r < rows0; ++r) {",
+            f"                        svst1_hor_za32(0, r, pn0, c + (i + r) * {ldc} + j);",
+            f"                        svst1_hor_za32(1, r, pn1, c + (i + r) * {ldc} + j1);",
+            "                    }",
+            "                    for (uint64_t r = 0; r < rows1; ++r) {",
+            f"                        svst1_hor_za32(2, r, pn0, c + (i + t + r) * {ldc} + j);",
+            f"                        svst1_hor_za32(3, r, pn1, c + (i + t + r) * {ldc} + j1);",
+            "                    }",
+            "                }",
             "            }",
             "        }",
             "    }",
             "}",
             "",
             f"int {self.symbol}({params}) {{",
-            "    // A row panel spans two streaming vectors of rows.",
+            "    // A row panel spans two streaming vectors of rows, a B column panel as many columns.",
             "    const uint64_t panel = 2 * svcntsw();",
             f"    const uint64_t padded_rows = ({m} + panel - 1) / panel * panel;",
-            f"    float* ap = malloc(padded_rows * {k} * sizeof(float));",
+            f"    const uint64_t padded_cols = ({n} + panel - 1) / panel * panel;",
+            f"    float* ap = {take}((padded_rows + padded_cols) * {k});",
             "    if (ap == NULL) {",
             "        return 1;",
             "    }",
@@ -1814,7 +1921,7 @@ class _MatmulEmitter(_KernelEmitter):
             "        }",
             "    }",
             f"    {self._tiles_symbol}(ap, {rhs.pointer()}, {out.pointer()});",
-            "    free(ap);",
+            f"    {give}(ap);",
             "    return 0;",
             "}",
         ]

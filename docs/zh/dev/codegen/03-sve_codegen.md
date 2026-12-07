@@ -405,31 +405,44 @@ def matmul_cpu(
 
 SME 内核每轮计算一个 `2T x 2T` 的输出块，`T = SVL / 32`。每个 K 步加载两个 A 向量和两个 B 向量，
 向 `za0`–`za3` 发出四条 `FMOPA`，每条外积对应一次加载。行、列谓词屏蔽超出 `M`、`N` 的部分，
-因此任意正形状都使用同一个循环。`FMOPA` 需要 A 的列向量，而行主序的 A 中列元素有跨度，所以非流式入口
-先把 A 转置成按 K 排列、每块 `2T` 行的面板（超出 `M` 的行填零），存入每次调用分配的工作区。
-工作区大小取决于运行时的 SVL，入口用 `svcntsw()` 读取；同一份产物适用于任意 SVL。FMOPA 例程带有
-`__arm_locally_streaming __arm_new("za")`：它保持普通 C 调用约定，由编译器在函数体前后切换流式模式并启用 ZA。
+因此任意正形状都使用同一组循环。
+
+| 步骤 | 位置 | 内容 |
+| ---- | ---- | ---- |
+| 打包 A | 非流式入口 | `FMOPA` 需要 A 的列向量，而行主序的 A 中列元素有跨度，所以把 A 转置成按 K 排列、每块 `2T` 行的面板，超出 `M` 的行填零 |
+| 打包 B | 流式例程 | B 的一个列面板中相邻 K 步相隔一整行（N = 1024 时为 4 KiB），所以把 B 复制成按 K 排列、每块 `2T` 列的面板，超出 `N` 的列填零，放在 A 的面板之后 |
+| 乘法 | 流式例程 | K 按 256 步分块；块内 A 按四个行面板分块，该 K 块的每个 B 面板依次经过这些 A 面板。第一个 K 块从零开始累加 ZA，之后的 K 块把上一块写回的 C 行重新加载进 ZA |
+
+FP32 值写出再读回是精确的，所以 K 分块后每个输出仍是按 K 顺序的融合乘加链。SVL 为 512 时，一个打包面板在
+每个 K 块中占 32 KiB，正在使用的 A、B 面板共 64 KiB，放得进 L2，但超过目前测过的 SME 核的 32 KiB L1D。工作区（先 A 后 B，各自补齐到整面板）大小取决于运行时的 SVL，
+入口用 `svcntsw()` 读取；同一份产物适用于任意 SVL。工作区按 64 字节对齐，并在调用之间保存在文件作用域的槽位中：
+调用取出缓存的块，若容量足够就直接使用，否则另行分配；最后归还的调用保留它的块。并发调用各用各的块。
+每个内核库至多有一个块在调用结束后保留，直到进程退出。流式例程带有 `__arm_locally_streaming __arm_new("za")`：
+它保持普通 C 调用约定，由编译器在函数体前后切换流式模式并启用 ZA。
 
 ```c
 __arm_new("za") __arm_locally_streaming
-static __attribute__((noinline)) void mm_sme_tiles(const float* ap, const float* b, float* c) {
-    ...
-            for (uint64_t q = 0; q < 7; ++q) {
-                const svfloat32_t a0 = svld1_f32(all, a_panel + q * panel);
-                const svfloat32_t a1 = svld1_f32(all, a_panel + q * panel + t);
-                const svfloat32_t b0 = svld1_f32(pn0, b + q * 19 + j);
-                const svfloat32_t b1 = svld1_f32(pn1, b + q * 19 + j1);
-                svmopa_za32_f32_m(0, pm0, pn0, a0, b0);
-                svmopa_za32_f32_m(1, pm0, pn1, a0, b1);
-                svmopa_za32_f32_m(2, pm1, pn0, a1, b0);
-                svmopa_za32_f32_m(3, pm1, pn1, a1, b1);
-            }
-    ...
+static __attribute__((noinline)) void mm_sme_tiles(float* ap, const float* b, float* c) {
+    ...  // copy B into the panels after A's
+    for (uint64_t q0 = 0; q0 < 7; q0 += 256) {
+        ...  // zero ZA, or load the C rows of the block (q0 > 0)
+                    for (uint64_t q = q0; q < q1; ++q) {
+                        const svfloat32_t a0 = svld1_f32(all, a_panel + q * panel);
+                        const svfloat32_t a1 = svld1_f32(all, a_panel + q * panel + t);
+                        const svfloat32_t b0 = svld1_f32(all, b_panel + q * panel);
+                        const svfloat32_t b1 = svld1_f32(all, b_panel + q * panel + t);
+                        svmopa_za32_f32_m(0, pm0, pn0, a0, b0);
+                        svmopa_za32_f32_m(1, pm0, pn1, a0, b1);
+                        svmopa_za32_f32_m(2, pm1, pn0, a1, b0);
+                        svmopa_za32_f32_m(3, pm1, pn1, a1, b1);
+                    }
+        ...  // store the ZA rows of the block to C
+    }
 }
 
 int mm_kernel(const float* restrict a, const float* restrict b, float* restrict c) {
     const uint64_t panel = 2 * svcntsw();
-    ...  // allocate and pack A, call mm_sme_tiles, free
+    ...  // take the workspace, pack A, call mm_sme_tiles, give the workspace back
 }
 ```
 
@@ -515,4 +528,4 @@ Linux 报告 `HWCAP_SVE`；若 `vector_bits` 固定，还要求线程向量长�
 
 矩阵乘法测试检查生成的 SME 和可移植源码、窗口偏移、被拒绝的写法以及 SME 能力检查。可移植内核在主机上运行，
 必须与 FP32 FMA 链逐位一致；这些比特由模拟参考（FP64 精确乘积加向奇数舍入的求和）给出。在 SME 主机上把
-`PYPTO_TEST_SME_CC` 设为支持 SME 的 Clang 后，还会在 CPU 提供的 128、256、512 位 SVL 下运行 SME 内核。在 SVE 主机上，每个形状的一份与向量长度无关的 SVE 内核会在 CPU 提供的 128、256、512 位向量长度下运行，编译器由 `PYPTO_TEST_SVE_CC` 指定（默认 `cc`），结果必须与 FMA 链逐位一致；运行它的线程不调用任何 Torch 内核，因为这些内核可能假定进程默认的向量长度。在编译器支持 SVE 内建函数的任意 AArch64 主机上，内核汇编必须包含按元素 `FMLA`。
+`PYPTO_TEST_SME_CC` 设为支持 SME 的 Clang 后，还会在 CPU 提供的 128、256、512 位 SVL 下运行 SME 内核，包括超过 256 步 K 块和四面板行块的形状，以及同一个库在不同 SVL 之间切换调用，缓存的工作区必须随 SVL 变化。在 SVE 主机上，每个形状的一份与向量长度无关的 SVE 内核会在 CPU 提供的 128、256、512 位向量长度下运行，编译器由 `PYPTO_TEST_SVE_CC` 指定（默认 `cc`），结果必须与 FMA 链逐位一致；运行它的线程不调用任何 Torch 内核，因为这些内核可能假定进程默认的向量长度。在编译器支持 SVE 内建函数的任意 AArch64 主机上，内核汇编必须包含按元素 `FMLA`。

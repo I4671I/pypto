@@ -500,35 +500,51 @@ says and never `sve`, which is used only when named. Any engine can be named:
 The SME kernel computes one `2T x 2T` output block per pass, where `T = SVL / 32`.
 Each K step loads two A and two B vectors and issues four `FMOPA`s into
 `za0`–`za3`, one load per outer product. Row and column predicates mask
-everything beyond `M` and `N`, so every positive shape uses the same loop.
-`FMOPA` takes A column vectors, which a row-major A stores with a stride, so the
-non-streaming entry first transposes A into K-major panels of `2T` rows, with
-zeros past `M`, in a workspace it allocates per call. The workspace size depends
-on the run-time SVL, which the entry reads with `svcntsw()`; one build serves
-every SVL. The FMOPA routine is `__arm_locally_streaming __arm_new("za")`: it
-keeps the ordinary C calling convention, and the compiler enters streaming mode
-and enables ZA around its body.
+everything beyond `M` and `N`, so every positive shape uses the same loops.
+
+| Step | Where | What |
+| ---- | ----- | ---- |
+| Pack A | non-streaming entry | `FMOPA` takes A column vectors, which a row-major A stores with a stride, so A is transposed into K-major panels of `2T` rows, zero past `M` |
+| Pack B | streaming routine | consecutive K steps of a B column panel are a row stride apart (4 KiB at N = 1024), so B is copied into K-major panels of `2T` columns, zero past `N`, after A's |
+| Multiply | streaming routine | K in blocks of 256 steps; within one, A in blocks of four row panels, which every B panel of the block passes in turn. The first K block starts ZA from zero, later ones load the C rows the previous block stored back into ZA |
+
+Storing an FP32 value and loading it back is exact, so the K blocks keep every
+output the K-ordered chain of fused multiply-adds. At SVL 512 a packed panel
+holds 32 KiB per K block, so the A and B panels in use (64 KiB) fit in L2 but not
+in the 32 KiB L1D of the SME cores tested so far. The workspace (A then B, each
+padded to whole panels) depends on the run-time SVL, which the entry reads with
+`svcntsw()`; one build serves every SVL. It is 64-byte aligned and kept between
+calls in a file-scope slot: a call takes the cached block when it is large
+enough and otherwise allocates one, and the call that returns its block last
+keeps it. Concurrent calls each get their own block. At most one block per
+kernel library outlives a call, until the process exits. The streaming routine
+is `__arm_locally_streaming __arm_new("za")`: it keeps the ordinary C calling
+convention, and the compiler enters streaming mode and enables ZA around its
+body.
 
 ```c
 __arm_new("za") __arm_locally_streaming
-static __attribute__((noinline)) void mm_sme_tiles(const float* ap, const float* b, float* c) {
-    ...
-            for (uint64_t q = 0; q < 7; ++q) {
-                const svfloat32_t a0 = svld1_f32(all, a_panel + q * panel);
-                const svfloat32_t a1 = svld1_f32(all, a_panel + q * panel + t);
-                const svfloat32_t b0 = svld1_f32(pn0, b + q * 19 + j);
-                const svfloat32_t b1 = svld1_f32(pn1, b + q * 19 + j1);
-                svmopa_za32_f32_m(0, pm0, pn0, a0, b0);
-                svmopa_za32_f32_m(1, pm0, pn1, a0, b1);
-                svmopa_za32_f32_m(2, pm1, pn0, a1, b0);
-                svmopa_za32_f32_m(3, pm1, pn1, a1, b1);
-            }
-    ...
+static __attribute__((noinline)) void mm_sme_tiles(float* ap, const float* b, float* c) {
+    ...  // copy B into the panels after A's
+    for (uint64_t q0 = 0; q0 < 7; q0 += 256) {
+        ...  // zero ZA, or load the C rows of the block (q0 > 0)
+                    for (uint64_t q = q0; q < q1; ++q) {
+                        const svfloat32_t a0 = svld1_f32(all, a_panel + q * panel);
+                        const svfloat32_t a1 = svld1_f32(all, a_panel + q * panel + t);
+                        const svfloat32_t b0 = svld1_f32(all, b_panel + q * panel);
+                        const svfloat32_t b1 = svld1_f32(all, b_panel + q * panel + t);
+                        svmopa_za32_f32_m(0, pm0, pn0, a0, b0);
+                        svmopa_za32_f32_m(1, pm0, pn1, a0, b1);
+                        svmopa_za32_f32_m(2, pm1, pn0, a1, b0);
+                        svmopa_za32_f32_m(3, pm1, pn1, a1, b1);
+                    }
+        ...  // store the ZA rows of the block to C
+    }
 }
 
 int mm_kernel(const float* restrict a, const float* restrict b, float* restrict c) {
     const uint64_t panel = 2 * svcntsw();
-    ...  // allocate and pack A, call mm_sme_tiles, free
+    ...  // take the workspace, pack A, call mm_sme_tiles, give the workspace back
 }
 ```
 
@@ -643,7 +659,9 @@ the rejected forms, and the SME capability checks. The portable kernel runs on
 the host and must match the FP32 FMA chain bit for bit; an emulated reference
 (exact FP64 products, round-to-odd sums) supplies those bits. Setting
 `PYPTO_TEST_SME_CC` to an SME-capable Clang on an SME host also runs the SME
-kernel at SVLs of 128, 256 and 512 bits where the CPU offers them. On an SVE
+kernel at SVLs of 128, 256 and 512 bits where the CPU offers them, including
+shapes past the 256-step K block and the four-panel row block, and one library
+at changing SVLs, so the cached workspace must follow the SVL. On an SVE
 host, one vector-length-agnostic SVE kernel per shape runs at vector lengths of
 128, 256 and 512 bits where the CPU offers them, compiled with
 `PYPTO_TEST_SVE_CC` (default `cc`), and must match the FMA chain bit for bit;
