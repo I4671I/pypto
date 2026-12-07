@@ -2168,6 +2168,39 @@ def test_matmul_sme_codegen_and_config():
     assert [p["shape"] for p in config["params"]] == [[13, 7], [7, 19], [13, 19]]
 
 
+def test_matmul_sme_codegen_blocks_k_and_caches_the_workspace():
+    """K = 300 spans two SME K blocks of 256 steps.
+
+    The streaming routine first copies B into K-major panels after A's, then
+    multiplies K block by K block. The first block starts ZA from zero; the
+    second must load the C rows the first stored, or it would drop 256 terms of
+    every chain. The entry takes its workspace from a file-scope cache only
+    when the cached block is large enough (the size depends on the run-time
+    SVL) and gives it back afterwards.
+    """
+    files = sve_codegen.generate(_lower(_matmul(70, 300, 37)), sve_codegen.SVETargetConfig.sme())
+    source = files["kernels/sve/mm.c"]
+    assert "float* bp = ap + (70 + panel - 1) / panel * panel * 300;" in source
+    assert "svst1_f32(all, bp_panel + q * panel, svld1_f32(pn0, b + q * 37 + j));" in source
+    assert "for (uint64_t q0 = 0; q0 < 300; q0 += 256) {" in source
+    assert "for (uint64_t i0 = 0; i0 < 70; i0 += 4 * panel) {" in source
+    assert "if (q0 == 0) {" in source and "svzero_za();" in source
+    assert "svld1_hor_za32(0, r, pn0, c + (i + r) * 37 + j);" in source
+    assert "svld1_hor_za32(3, r, pn1, c + (i + t + r) * 37 + j1);" in source
+    assert "static void* mm_sme_workspace;" in source
+    assert "if (block != NULL && *(const uint64_t*)block >= floats) {" in source
+    assert "float* ap = mm_sme_take((padded_rows + padded_cols) * 300);" in source
+    assert "mm_sme_give(ap);" in source
+
+
+def test_matmul_rejects_a_workspace_past_the_byte_limit():
+    # Each operand stays under 2**62 bytes (A and B 2**61, C 2**60), but the SME
+    # workspace, A and B padded to whole panels, would reach 2**62 bytes; past
+    # the limit the kernel's uint64_t byte counts are no longer known to be safe.
+    with pytest.raises(ValueError, match="too large"):
+        sve_codegen.generate(_lower(_matmul(2**29, 2**30, 2**29)), sve_codegen.SVETargetConfig.sme())
+
+
 def test_matmul_portable_codegen_uses_explicit_fma():
     files = sve_codegen.generate(_lower(_matmul(13, 7, 19)))
     source = files["kernels/sve/mm.c"]
@@ -2215,6 +2248,30 @@ def test_matmul_parameter_names_avoid_kernel_identifiers():
     assert "int mm_kernel(const float* restrict ap_1, const float* restrict panel_1, " in source
     assert "float* restrict mm_sme_tiles_1) {" in source
     assert "mm_sme_tiles(ap, panel_1, mm_sme_tiles_1);" in source
+
+    # The SME entry also declares padded_cols and calls the file-scope helpers
+    # that take and give back the cached workspace; a parameter with one of
+    # these names would hide it inside the entry and break the build.
+    @pl.program
+    class WorkspaceClash:
+        @pl.function(type=pl.FunctionType.InCore)
+        def mm(
+            self,
+            padded_cols: pl.Tensor[[4, 3], pl.FP32],
+            mm_sme_take: pl.Tensor[[3, 5], pl.FP32],
+            mm_sme_give: pl.Out[pl.Tensor[[4, 5], pl.FP32]],
+        ) -> pl.Tensor[[4, 5], pl.FP32]:
+            mm_sme_give = pl.tensor.assemble(mm_sme_give, pl.matmul(padded_cols, mm_sme_take), [0, 0])
+            return mm_sme_give
+
+    files = sve_codegen.generate(_lower(WorkspaceClash), sve_codegen.SVETargetConfig.sme())
+    source = files["kernels/sve/mm.c"]
+    assert "const float* restrict padded_cols_1" in source
+    assert "const float* restrict mm_sme_take_1" in source
+    assert "float* restrict mm_sme_give_1) {" in source
+    assert "float* ap = mm_sme_take((padded_rows + padded_cols) * 3);" in source
+    assert "mm_sme_tiles(ap, mm_sme_take_1, mm_sme_give_1);" in source
+    assert "mm_sme_give(ap);" in source
 
 
 def test_matmul_parameter_names_avoid_header_macros():
@@ -3134,14 +3191,16 @@ def test_matmul_sme_blocked_shapes_execute_bit_exact(tmp_path, svl_bits):
     uninitialized C (the output starts as NaN) changes the bits. With T = SVL /
     32, a row block is 32, 64 or 128 rows: M = 130 and 129 leave a partial row
     block at every SVL, and the windowed case reloads through C's leading
-    dimension and offset. Each program runs twice, so the second call takes
-    the workspace the first one cached.
+    dimension and offset. At SVL 512 (T = 16) only M = 150, N = 57 reloads a
+    partly filled second tile row (6 of 16 rows) and column (9 of 16 columns);
+    at 128 bits M = 70 and the window do. Each program runs twice, so the
+    second call takes the workspace the first one cached.
     """
     compiler = _sme_test_compiler()
     assert compiler is not None
     target = sve_codegen.SVETargetConfig.sme(compiler)
     # K = 257: one tail step in the second block; 513: three blocks; 1000: four.
-    shapes = [(130, 257, 37), (70, 513, 65), (129, 300, 1), (1, 1000, 3)]
+    shapes = [(130, 257, 37), (70, 513, 65), (129, 300, 1), (1, 1000, 3), (150, 300, 57)]
     programs = [_compile_cpu(_matmul(*shape), tmp_path / f"mm{i}", target) for i, shape in enumerate(shapes)]
     window = _compile_cpu(_windowed_blocked_matmul(), tmp_path / "window", target)
 
@@ -3172,15 +3231,19 @@ def test_matmul_sme_workspace_follows_svl_changes(tmp_path):
     """One library called at 128, 512, 128 and 256 bits keeps its results exact.
 
     The kernel keeps its packing workspace between calls. Its size depends on
-    SVL (M = 33 pads to 40 rows at 128 bits and to 64 at 512), so a call at a
-    longer SVL than the cached block was sized for must not reuse that block.
-    An SVL the CPU does not offer skips the test.
+    SVL (M = 33 pads to 40 rows at 128 bits and to 64 at 512, N = 47 to 48 and
+    64), so a call at a longer SVL than the cached block was sized for must not
+    reuse that block. K = 2000 makes the 128-bit block 704,000 bytes, past
+    glibc's 128 KiB mmap threshold, so it gets a mapping of its own: a 512-bit
+    call reusing it would write about 0.3 MB past that mapping and most
+    likely fault, where a block on the heap could be overrun silently. An SVL
+    the CPU does not offer skips the test.
     """
     compiler = _sme_test_compiler()
     assert compiler is not None
-    compiled = _compile_cpu(_matmul(33, 300, 47), tmp_path, sve_codegen.SVETargetConfig.sme(compiler))
+    compiled = _compile_cpu(_matmul(33, 2000, 47), tmp_path, sve_codegen.SVETargetConfig.sme(compiler))
     generator = torch.Generator().manual_seed(33)
-    a, b = torch.randn(33, 300, generator=generator), torch.randn(300, 47, generator=generator)
+    a, b = torch.randn(33, 2000, generator=generator), torch.randn(2000, 47, generator=generator)
     for svl_bits in (128, 512, 128, 256):
         _run_with_svl(svl_bits // 8, lambda: _check_matmul_result(compiled, a, b))
 

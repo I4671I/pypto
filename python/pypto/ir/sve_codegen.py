@@ -138,11 +138,11 @@ _MAX_MATMUL_BYTES = 2**62
 # row panel writes at most 128 x 64 FP32 values (32 KiB), which stays in L1, so
 # the strided writes of the transposition do not evict each other.
 _MATMUL_PACK_K_BLOCK = 64
-# K steps per SME block. A packed panel holds this many K steps of 2T rows (A)
-# or columns (B): 32 KiB at SVL 512. The A and B panels in use (64 KiB) fit in
-# L2 but not in the 32 KiB L1D of the SME cores tested so far; the value is not
-# tuned. After each K block the routine stores C, and the next block loads it
-# back into ZA.
+# K steps per SME block. One K block of a packed panel, 2T rows (A) or columns
+# (B) by this many K steps, is 32 KiB at SVL 512. The A and B panels in use
+# (64 KiB) fit in L2 but not in the 32 KiB L1D of the SME cores tested so far;
+# the value is not tuned. After each K block the routine stores C, and the next
+# block loads it back into ZA.
 _SME_MATMUL_K_BLOCK = 256
 # A row panels per SME row block: at SVL 512, 4 x 32 KiB of packed A per K
 # block, which stays in L2 while every B panel of the K block passes it.
@@ -1246,7 +1246,7 @@ class _MatrixWindow:
 # Identifiers the matmul kernel bodies declare or call. A parameter with one of
 # these names would shadow it inside the entry function, so it is renamed.
 _MATMUL_IDENTIFIERS = frozenset(
-    "i j q r i0 q0 q1 panel padded_rows ap ap_panel a_row a_iq b_row c_row malloc free svcntsw fmaf".split()
+    "i j q r i0 q0 q1 panel padded_rows ap ap_panel a_row a_iq b_row c_row svcntsw fmaf".split()
 )
 
 
@@ -1346,8 +1346,11 @@ class _MatmulEmitter(_KernelEmitter):
         if self._engine == MATMUL_ENGINE_SVE:
             engine_names = _SVE_MATMUL_IDENTIFIERS
         elif self._engine == MATMUL_ENGINE_SME:
-            # The entry's other local, its allocator and the file-scope workspace cache.
-            engine_names = frozenset(["padded_cols", "aligned_alloc", *self._workspace_symbols])
+            # The entry's other local and the workspace helpers it calls. The
+            # helpers' own calls (aligned_alloc, free) and the cache variable
+            # live outside the entry, where a parameter name cannot hide them.
+            _cache, take, give = self._workspace_symbols
+            engine_names = frozenset(["padded_cols", take, give])
         return {*_MATMUL_IDENTIFIERS, *engine_names, *_MATMUL_HEADER_MACROS, self._tiles_symbol, *_C_RESERVED}
 
     def _parameter_shape(self, param_type: _ir_core.TensorType, name: str) -> list[int]:
