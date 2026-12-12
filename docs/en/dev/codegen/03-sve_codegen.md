@@ -490,7 +490,7 @@ compare with Torch using an error bound, or with the FMA chain bit for bit.
 | Engine | Selected when | Kernel |
 | ------ | ------------- | ------ |
 | `sme` | `march` enables SME, e.g. `SVETargetConfig.sme()` | `FMOPA` outer products accumulated in the four FP32 ZA tiles |
-| `sve` | `matmul_engine="sve"` with a `march` that names SVE | Register-blocked `FMLA` by element; vector-length agnostic with `vector_bits=None` |
+| `sve` | `matmul_engine="sve"` with a `march` that names SVE | `FMLA` by element on packed A and B panels; vector-length agnostic with `vector_bits=None` |
 | `portable` | any other target (`native`, `armv8.2-a+sve`) | Row-by-row `fmaf` loop that the C compiler vectorizes along N |
 
 `matmul_engine="auto"`, the default, picks `sme` or `portable` as the table
@@ -576,32 +576,40 @@ the calling thread; any SVL is accepted. `@pl.jit` CPU compilation uses the
 native target and therefore the portable engine.
 
 The SVE kernel keeps an output block of 8 rows by two vectors (`2T` columns,
-`T = VL / 32`) in 16 Z-register accumulators. Every four K steps it loads the four
-A values `A[i + r][q .. q + 3]` of each row with one `svld1rq_f32` (`LD1RQW`,
-repeated in every 128-bit segment) and, per step, two vectors of B's row; each
-`svmla_lane_f32` (`FMLA` by element) multiplies a B vector by one of those A
-values. K steps past a multiple of 4 multiply by a broadcast scalar. Column
-predicates mask everything beyond `N`; since `M` is static, rows past the last
-multiple of 8 get one block emitted for exactly the remaining rows. For each
-`2T`-column panel the kernel walks K in blocks of 256 steps, so the B panel stays
-in L1 while every row block of A streams past it; later K blocks reload the
-partial sums from C, which is exact. A and B are read in place, so the SVE entry
-allocates nothing and always returns 0. It reads the vector length with
-`svcntw()`, so with `vector_bits=None` one build serves every SVE length, such
-as the 256-bit Kunpeng 920F and the 512-bit LSKP cores:
+`T = VL / 32`) in 16 Z-register accumulators. Like the SME kernel it first packs
+both operands into a cached workspace, A then B, so that every load of the
+multiply loop is contiguous; read in place, the 8 rows of A are 8 streams and
+consecutive K steps of B a row stride apart.
+
+| Step | Routine | What |
+| ---- | ------- | ---- |
+| Pack A | `mm_sve_pack_a` | K-major panels of 8 rows, `ap[i0 * K + q * 8 + r] = A[i0 + r][q]`, zero past `M`. Per round it loads `T` K steps of each of the 8 rows, zips row `r` with row `r + 4` and stores four such vectors as 4-float structures (`ST4W`), which lays out the 8 values of one K step after another |
+| Pack B | `mm_sve_pack_b` | K-major panels of `2T` columns, zero past `N`, copied by vectors |
+| Multiply | `mm_sve_tiles` | per K step two `svld1rq_f32` (`LD1RQW`, four rows each, repeated in every 128-bit segment) and two B vectors; each `svmla_lane_f32` (`FMLA` by element) multiplies a B vector by one row's value. K in blocks of 256 steps; within one, A in blocks of 16 row panels, which every B panel of the block passes in turn. The first K block starts from zero, later ones reload the partial sums from C, which is exact |
+
+Rows past `M` are computed from the zero padding but never loaded or stored;
+column predicates mask everything beyond `N`. The workspace is cached between
+calls exactly as for the SME kernel, so the SVE entry also returns 1 when it
+cannot be allocated. All routines read the vector length with `svcntw()`, so
+with `vector_bits=None` one build serves every SVE length, such as the 256-bit
+Kunpeng 920F and the 512-bit LSKP cores:
 
 ```c
-int mm_kernel(const float* restrict a, const float* restrict b, float* restrict c) {
-    const uint64_t t = svcntw();  // FP32 lanes per SVE vector
+static __attribute__((noinline)) void mm_sve_tiles(const float* restrict ap, float* restrict c) {
     ...
-                for (; q < q4; q += 4) {
-                    const svfloat32_t aq0 = svld1rq_f32(all, a0 + q);
-                    ...
-                    const svfloat32_t b0_0 = svld1_f32(pn0, b + (q + 0) * 19 + j);
-                    const svfloat32_t b1_0 = svld1_f32(pn1, b + (q + 0) * 19 + j1);
-                    acc0_0 = svmla_lane_f32(acc0_0, b0_0, aq0, 0);
-                    acc0_1 = svmla_lane_f32(acc0_1, b1_0, aq0, 0);
-                    ...
+                    for (; q < q4; q += 4) {
+                        const svfloat32_t a0_0 = svld1rq_f32(all, a_panel + q * 8);
+                        const svfloat32_t a1_0 = svld1rq_f32(all, a_panel + q * 8 + 4);
+                        const svfloat32_t b0_0 = svld1_f32(all, b_panel + q * panel);
+                        const svfloat32_t b1_0 = svld1_f32(all, b_panel + q * panel + t);
+                        acc0_0 = svmla_lane_f32(acc0_0, b0_0, a0_0, 0);
+                        acc0_1 = svmla_lane_f32(acc0_1, b1_0, a0_0, 0);
+                        ...
+}
+
+int mm_kernel(const float* restrict a, const float* restrict b, float* restrict c) {
+    const uint64_t panel = 2 * svcntw();
+    ...  // take the workspace, call mm_sve_pack_a, mm_sve_pack_b and mm_sve_tiles, give it back
 }
 ```
 
@@ -663,7 +671,8 @@ kernel at SVLs of 128, 256 and 512 bits where the CPU offers them, including
 shapes past the 256-step K block and the four-panel row block, and one library
 at changing SVLs, so the cached workspace must follow the SVL. On an SVE
 host, one vector-length-agnostic SVE kernel per shape runs at vector lengths of
-128, 256 and 512 bits where the CPU offers them, compiled with
+128, 256 and 512 bits where the CPU offers them, including shapes past the
+256-step K block and the 16-panel row block, compiled with
 `PYPTO_TEST_SVE_CC` (default `cc`), and must match the FMA chain bit for bit;
 the thread running it touches no Torch kernel, which may assume the process's
 default length. On any AArch64 host whose compiler has the SVE intrinsics, the

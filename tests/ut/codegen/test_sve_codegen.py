@@ -2343,69 +2343,142 @@ def test_matmul_sve_codegen_and_config():
     source = files["kernels/sve/mm.c"]
     config = json.loads(files["kernels/sve/mm.json"])
 
-    assert "#include <arm_sve.h>" in source and "arm_sme" not in source and "malloc" not in source
+    assert "#include <arm_sve.h>" in source and "arm_sme" not in source
     assert "int mm_kernel(const float* restrict a, const float* restrict b, float* restrict c) {" in source
     assert "const uint64_t t = svcntw();" in source  # the vector length is read at run time
-    assert "// Returns 0; it allocates nothing." in source
-    # M = 13 is one full block of 8 rows plus a block of the remaining 5.
-    assert "for (uint64_t i = 0; i < 8; i += 8) {" in source
-    assert "const uint64_t i = 8;" in source
-    assert source.count("acc7_1 = svmla_lane_f32(acc7_1, b1_3, aq7, 3);") == 1
-    assert "acc4_1 = svmla_lane_f32(acc4_1, b1_3, aq4, 3);" in source
-    # Each row loads four K steps of A at once, replicated per 128-bit segment;
-    # K steps past a multiple of 4 multiply by a broadcast scalar instead.
-    assert "const svfloat32_t aq0 = svld1rq_f32(all, a0 + q);" in source
-    assert "acc0_0 = svmla_n_f32_x(all, acc0_0, b0, a0[q]);" in source
-    # Later K blocks continue each output's chain from the stored partial sum.
-    assert "acc0_0 = svld1_f32(pn0, c0 + j);" in source
+    # The entry packs both operands into the cached workspace (A's 8-row
+    # panels, M = 13 padded to 16 rows, then B's 2T-column panels), so it can
+    # fail to allocate.
+    assert "// Returns 0, or 1 when the workspace cannot be allocated." in source
+    assert "const uint64_t padded_rows = 16;" in source
+    assert "float* ap = mm_sve_take((padded_rows + padded_cols) * 7);" in source
+    assert "mm_sve_pack_a(a, ap);" in source
+    assert "mm_sve_pack_b(b, ap + padded_rows * 7);" in source
+    assert "mm_sve_tiles(ap, c);" in source and "mm_sve_give(ap);" in source
+    # Packed A is K-major in panels of 8 rows, transposed T K steps at a time:
+    # rows past M load as zero (addressed at the panel's first row), and the
+    # ST4W predicates stop at K, counted in half K steps.
+    assert "const svfloat32_t r0 = svld1_f32(pk, a + i0 * 7 + q0);" in source
+    assert (
+        "const svfloat32_t r5 = svld1_f32(13 - i0 > 5 ? pk : svpfalse_b(), "
+        "a + (13 - i0 > 5 ? i0 + 5 : i0) * 7 + q0);"
+    ) in source
+    assert "const uint64_t live = 2 * (7 - q0);" in source
+    assert "svst4_f32(svwhilelt_b32_u64(t, live), ap_panel + q0 * 8 + 4 * t," in source
+    # With live <= T the ZIP2 store's address would lie past the panel, and for
+    # K = 1 at 512 bits past the workspace too, so the store is skipped.
+    assert "            if (live > t) {\n                svst4_f32(svwhilelt_b32_u64(t, live)," in source
+    # Packed B holds 2T columns per K step; columns past N load as zero.
+    assert "svst1_f32(all, bp_panel + q * panel + t, svld1_vnum_f32(pn1, b + q * 19 + j, 1));" in source
+    assert "const float* bp = ap + 112;" in source  # B's panels follow A's 16 x 7 floats
+    # Each K step loads the 8 rows' values as two quadwords and multiplies
+    # each B vector by one row's value: FMLA by element, in 4-step rounds and
+    # a tail loop for the K block's last steps.
+    assert "const svfloat32_t a1_3 = svld1rq_f32(all, a_panel + (q + 3) * 8 + 4);" in source
+    assert source.count("acc7_1 = svmla_lane_f32(acc7_1, b1_3, a1_3, 3);") == 1
+    assert "const svfloat32_t a0 = svld1rq_f32(all, a_panel + q * 8);" in source
+    assert "acc4_1 = svmla_lane_f32(acc4_1, b1, a1, 0);" in source
+    # Later K blocks continue each output's chain from the stored partial sum;
+    # rows of the last block past M are neither loaded nor stored.
+    assert "const uint64_t rows = 13 - i < 8 ? 13 - i : 8;" in source
+    assert "acc0_0 = svld1_f32(pn0, c + (i + 0) * 19 + j);" in source
     assert "acc0_0 = svdup_n_f32(0.0f);" in source
-    assert "svst1_f32(pn1, c4 + j1, acc4_1);" in source
+    assert "if (rows > 4) {" in source
+    assert "svst1_f32(pn1, c + (i + 4) * 19 + j1, acc4_1);" in source
     assert config["engine"] == sve_codegen.MATMUL_ENGINE_SVE
     assert config["flags"] == ["-O3", "-march=armv8.2-a+sve"]
     assert config["link_flags"] == []  # FMLA intrinsics need no libm
     assert config["matmul"]["m"] == 13 and config["return_indices"] == [2]
 
 
-def test_matmul_sve_full_row_blocks_need_no_remainder_block():
-    source = sve_codegen.generate(_lower(_matmul(16, 4, 5)), _SVE_MATMUL_TARGET)["kernels/sve/mm.c"]
-    assert "for (uint64_t i = 0; i < 16; i += 8) {" in source
-    assert "const uint64_t i =" not in source
-    small = sve_codegen.generate(_lower(_matmul(3, 4, 5)), _SVE_MATMUL_TARGET)["kernels/sve/mm.c"]
-    assert "for (uint64_t i = 0;" not in small and "const uint64_t i = 0;" in small
-    assert "aq3" not in small  # a three-row block declares three rows only
+def test_matmul_sve_codegen_blocks_k_and_rows():
+    # K = 300 is a full 256-step block plus 44 steps; M = 150 is a row block of
+    # 16 panels (128 rows) plus 22 rows, the last panel padded to 24.
+    source = sve_codegen.generate(_lower(_matmul(150, 300, 57)), _SVE_MATMUL_TARGET)["kernels/sve/mm.c"]
+    assert "for (uint64_t q0 = 0; q0 < 300; q0 += 256) {" in source
+    assert "const uint64_t q1 = q0 + 256 < 300 ? q0 + 256 : 300;" in source
+    assert "for (uint64_t i0 = 0; i0 < 150; i0 += 128) {" in source
+    assert "const uint64_t padded_rows = 152;" in source
+    assert "const float* bp = ap + 45600;" in source  # 152 x 300
+    # A row count that fills its panels leaves no padding.
+    small = sve_codegen.generate(_lower(_matmul(16, 4, 5)), _SVE_MATMUL_TARGET)["kernels/sve/mm.c"]
+    assert "const uint64_t padded_rows = 16;" in small
 
 
 def test_matmul_sve_windows_use_offsets_and_leading_dimensions():
     files = sve_codegen.generate(_lower(_windowed_matmul()), _SVE_MATMUL_TARGET)
     source = files["kernels/sve/window_mm.c"]
-    # Window origins: A 3 * 12 + 2, B 1 * 40 + 5, C 4 * 50 + 6.
-    assert "const float* a0 = a + 38 + (i + 0) * 12;" in source
-    assert "float* c4 = c + 206 + (i + 4) * 50;" in source
-    assert "svld1_f32(pn1, b + 45 + (q + 2) * 40 + j1)" in source
-    assert "svld1_f32(pn0, b + 45 + q * 40 + j)" in source
+    # Window origins: A 3 * 12 + 2, B 1 * 40 + 5, C 4 * 50 + 6. The packing
+    # routines and the multiply take the origins and use the leading dimensions.
+    assert "window_mm_sve_pack_a(a + 38, ap);" in source
+    assert "window_mm_sve_pack_b(b + 45, ap + padded_rows * 7);" in source
+    assert "window_mm_sve_tiles(ap, c + 206);" in source
+    assert "const svfloat32_t r0 = svld1_f32(pk, a + i0 * 12 + q0);" in source
+    assert "svld1_vnum_f32(pn1, b + q * 40 + j, 1)" in source
+    assert "svst1_f32(pn1, c + (i + 4) * 50 + j1, acc4_1);" in source
     assert "svwhilelt_b32_u64(j + t, 19)" in source
 
 
-def test_matmul_sve_parameter_names_avoid_kernel_locals():
+def test_matmul_sve_parameter_names_avoid_kernel_identifiers():
+    # The SVE entry calls svcntw, its packing and multiply routines, and the
+    # workspace helpers, and declares padded_cols; a parameter with one of
+    # these names would hide it inside the entry and break the build.
     @pl.program
     class Clash:
         @pl.function(type=pl.FunctionType.InCore)
         def mm(
             self,
-            t: pl.Tensor[[4, 3], pl.FP32],
-            acc0_0: pl.Tensor[[3, 5], pl.FP32],
-            b1_3: pl.Out[pl.Tensor[[4, 5], pl.FP32]],
+            svcntw: pl.Tensor[[4, 3], pl.FP32],
+            mm_sve_pack_b: pl.Tensor[[3, 5], pl.FP32],
+            mm_sve_tiles: pl.Out[pl.Tensor[[4, 5], pl.FP32]],
         ) -> pl.Tensor[[4, 5], pl.FP32]:
-            b1_3 = pl.tensor.assemble(b1_3, pl.matmul(t, acc0_0), [0, 0])
-            return b1_3
+            mm_sve_tiles = pl.tensor.assemble(mm_sve_tiles, pl.matmul(svcntw, mm_sve_pack_b), [0, 0])
+            return mm_sve_tiles
 
     lowered = _lower(Clash)
     source = sve_codegen.generate(lowered, _SVE_MATMUL_TARGET)["kernels/sve/mm.c"]
-    assert "int mm_kernel(const float* restrict t_1, const float* restrict acc0_0_1, " in source
-    assert "float* restrict b1_3_1) {" in source
-    # The SVE kernel's locals are reserved for that engine only.
+    assert "int mm_kernel(const float* restrict svcntw_1, const float* restrict mm_sve_pack_b_1, " in source
+    assert "float* restrict mm_sve_tiles_1) {" in source
+    assert "mm_sve_pack_b(mm_sve_pack_b_1, ap + padded_rows * 3);" in source
+    assert "mm_sve_tiles(ap, mm_sve_tiles_1);" in source
+    # These names are reserved for the SVE engine only.
     portable = sve_codegen.generate(lowered)["kernels/sve/mm.c"]
-    assert "int mm_kernel(const float* restrict t, const float* restrict acc0_0, " in portable
+    assert "int mm_kernel(const float* restrict svcntw, const float* restrict mm_sve_pack_b, " in portable
+
+    @pl.program
+    class WorkspaceClash:
+        @pl.function(type=pl.FunctionType.InCore)
+        def mm(
+            self,
+            padded_cols: pl.Tensor[[4, 3], pl.FP32],
+            mm_sve_take: pl.Tensor[[3, 5], pl.FP32],
+            mm_sve_give: pl.Out[pl.Tensor[[4, 5], pl.FP32]],
+        ) -> pl.Tensor[[4, 5], pl.FP32]:
+            mm_sve_give = pl.tensor.assemble(mm_sve_give, pl.matmul(padded_cols, mm_sve_take), [0, 0])
+            return mm_sve_give
+
+    source = sve_codegen.generate(_lower(WorkspaceClash), _SVE_MATMUL_TARGET)["kernels/sve/mm.c"]
+    assert (
+        "int mm_kernel(const float* restrict padded_cols_1, const float* restrict mm_sve_take_1, " in source
+    )
+    assert "float* ap = mm_sve_take((padded_rows + padded_cols) * 3);" in source
+    assert "mm_sve_pack_a(padded_cols_1, ap);" in source
+    assert "mm_sve_tiles(ap, mm_sve_give_1);" in source and "mm_sve_give(ap);" in source
+
+    @pl.program
+    class PackClash:
+        @pl.function(type=pl.FunctionType.InCore)
+        def mm(
+            self,
+            mm_sve_pack_a: pl.Tensor[[4, 3], pl.FP32],
+            b: pl.Tensor[[3, 5], pl.FP32],
+            c: pl.Out[pl.Tensor[[4, 5], pl.FP32]],
+        ) -> pl.Tensor[[4, 5], pl.FP32]:
+            c = pl.tensor.assemble(c, pl.matmul(mm_sve_pack_a, b), [0, 0])
+            return c
+
+    source = sve_codegen.generate(_lower(PackClash), _SVE_MATMUL_TARGET)["kernels/sve/mm.c"]
+    assert "mm_sve_pack_a(mm_sve_pack_a_1, ap);" in source
 
 
 def test_matmul_engine_selection_and_validation():
@@ -3301,11 +3374,13 @@ def test_matmul_sve_executes_bit_exact_at_each_vector_length(tmp_path, vl_bits):
     """One vector-length-agnostic build per shape, run at each SVE length the CPU offers.
 
     With T = VL / 32 lanes and 2T-column panels, the shapes put N at and around
-    T and 2T for 128 to 512 bits; M at every remainder 0-7 of the 8-row block
-    (8, 9, 10, 11, 12, 13, 14, 7); K below and past a multiple of 4; and K past
-    the 256-step block, where later blocks reload the partial sums: 257 (the
-    second block is one tail step), 262 (one 4-step round and two tail steps)
-    and 300 (4-step rounds only).
+    T and 2T for 128 to 512 bits; M at every remainder 0-7 of the 8-row panel
+    (8, 9, 10, 11, 12, 13, 14, 7), whose padding rows are computed but never
+    stored; K below and past a multiple of 4; and K past the 256-step block,
+    where later blocks reload the partial sums: 257 (the second block is one
+    tail step), 262 (one 4-step round and two tail steps) and 300 (4-step
+    rounds only). 150 x 300 x 57 also spans two row blocks of 128 rows. 9 x 37 x
+    5 made BiSheng Clang 19.1.7 crash at -O3 with an earlier way of packing B.
 
     Torch runs only in this thread, at the process's default vector length:
     some Torch builds carry SVE kernels for one fixed length, chosen once per
@@ -3328,6 +3403,8 @@ def test_matmul_sve_executes_bit_exact_at_each_vector_length(tmp_path, vl_bits):
         (33, 65, 47),
         (16, 257, 8),
         (5, 300, 9),
+        (150, 300, 57),
+        (9, 37, 5),
     ]
     # (callable, a, b, preallocated output, expected bits; None means any NaN)
     calls: list[
@@ -3347,9 +3424,10 @@ def test_matmul_sve_executes_bit_exact_at_each_vector_length(tmp_path, vl_bits):
     expected = torch.full((30, 50), -7.0)
     expected[4:17, 6:25] = torch.from_numpy(_matmul_reference(a[3:16, 2:9].numpy(), b[1:8, 5:24].numpy()))
     calls.append((window, a, b, torch.full((30, 50), -7.0), expected))
-    # K = 1 and 2 take the scalar-multiplier tail; K = 4 (zero-padded) takes
-    # FMLA by element. Both must fuse each step in K order, like fmaf: from
-    # -(1 + 2^-11), adding (1 + 2^-12)^2 = 1 + 2^-11 + 2^-24 keeps 2^-24.
+    # K = 1 and 2 take the tail loop, K = 4 (zero-padded) one 4-step round;
+    # both multiply with FMLA by element, which must fuse each step in K
+    # order, like fmaf: from -(1 + 2^-11), adding (1 + 2^-12)^2 =
+    # 1 + 2^-11 + 2^-24 keeps 2^-24.
     # Subnormal products are kept, not flushed to zero; inf * 0 is NaN.
     singles = {k: _compile_cpu(_matmul(1, k, 1), tmp_path / f"k{k}", target) for k in (1, 2, 4)}
     lhs, rhs = [-(1 + 2.0**-11), 1 + 2.0**-12], [1.0, 1 + 2.0**-12]

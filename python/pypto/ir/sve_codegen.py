@@ -120,14 +120,20 @@ MATMUL_ENGINE_SME = "sme"
 MATMUL_ENGINE_SVE = "sve"
 MATMUL_ENGINE_PORTABLE = "portable"
 _MATMUL_ENGINES = (MATMUL_ENGINE_AUTO, MATMUL_ENGINE_SME, MATMUL_ENGINE_SVE, MATMUL_ENGINE_PORTABLE)
-# SVE engine register block: rows of A per block. With two vectors of columns
-# that is 16 accumulators, plus 8 replicated A quadwords (FMLA by element takes
-# its indexed operand from z0-z7) and 2 B vectors: 26 of the 32 Z registers.
+# SVE engine register block: rows of A per packed panel and per block of C.
+# With two vectors of columns that is 16 accumulators; one K step adds two
+# replicated A quadwords (FMLA by element takes its indexed operand from
+# z0-z7) and two B vectors, 20 of the 32 Z registers, so a 4-step unrolled
+# round still fits without spills. The code assumes exactly 8: two LD1RQW per
+# K step, and the ZIP + ST4W transpose that packs A.
 _SVE_MATMUL_ROWS = 8
-# K steps per SVE block. The B panel of one block (this many rows of 2 vectors,
-# 32 KiB at 512 bits, 16 KiB at 256) stays in a 64 KiB L1 while every row block
-# of A streams past it. A multiple of 4, the K steps one 128-bit A load covers.
+# K steps per SVE block. One K block of a packed B panel (2T columns, 16 KiB
+# at 256 bits, 32 KiB at 512) stays in a 64 KiB L1 while the A panels of a row
+# block pass it; one of A (8 rows, 8 KiB) streams from L2.
 _SVE_MATMUL_K_BLOCK = 256
+# A row panels per SVE row block: 16 x 8 KiB of packed A per K block, which
+# stays in L2 while every B panel of the K block passes it. Not tuned.
+_SVE_MATMUL_ROW_PANELS = 16
 # The largest SME streaming vector is 2048 bits, 64 FP32 lanes. A packed row
 # panel spans two ZA tiles, so it never has more rows than this bound.
 _MAX_SME_PANEL_ROWS = 2 * 2048 // 32
@@ -1242,30 +1248,10 @@ class _MatrixWindow:
 # Identifiers the matmul kernel bodies declare or call. A parameter with one of
 # these names would shadow it inside the entry function, so it is renamed.
 _MATMUL_IDENTIFIERS = frozenset("i j q panel padded_rows ap a_row a_iq b_row c_row svcntsw fmaf".split())
-
-
-def _sve_matmul_identifiers() -> frozenset[str]:
-    """Every identifier the SVE matmul kernel declares or calls (see _MatmulEmitter._sve_kernel)."""
-    rows = range(_SVE_MATMUL_ROWS)
-    fixed = (
-        "t all j j1 pn0 pn1 q q0 q1 q4 i b0 b1 svcntw svptrue_b32 svwhilelt_b32_u64 svdup_n_f32 "
-        "svld1_f32 svld1rq_f32 svmla_lane_f32 svmla_n_f32_x svst1_f32 svfloat32_t svbool_t"
-    ).split()
-    return frozenset(
-        [
-            *fixed,
-            *(f"{prefix}{r}" for prefix in ("a", "c", "aq") for r in rows),
-            *(f"acc{r}_{half}" for r in rows for half in (0, 1)),
-            *(f"b{half}_{step}" for half in (0, 1) for step in range(4)),
-        ]
-    )
-
-
-_SVE_MATMUL_IDENTIFIERS = _sve_matmul_identifiers()
 # Compiler options that fix the SVE or streaming vector length.
 _VECTOR_WIDTH_FLAGS = ("-msve-vector-bits", "-msve-streaming-vector-bits")
 # Object-like macros that the matmul kernels' extra headers define: <math.h>
-# (portable engine) and <stdlib.h> plus <arm_sme.h> (SME engine), as listed by
+# (portable engine), <stdlib.h> (SME and SVE engines) and <arm_sme.h>, as listed by
 # 'cc -dM -E' with glibc for GCC 10 and Clang 19, plus the C23 additions to
 # glibc's <math.h> (FP_INT_*, FP_LLOGB*, SNAN*) that compilers defaulting to
 # C23 expose, less the names _C_RESERVED and _C_RESERVED_RE already cover. A
@@ -1315,7 +1301,8 @@ class _MatmulEmitter(_KernelEmitter):
     the SME and portable engines agree bit for bit.
 
     The C entry ``int <func>_kernel(<tensor pointers in parameter order>)``
-    returns 0, or 1 when the SME engine cannot allocate its packing workspace.
+    returns 0, or 1 when the SME or SVE engine cannot allocate its packing
+    workspace.
     Inputs may alias each other; the output must not overlap either input,
     since it is written while they are read.
     """
@@ -1329,34 +1316,31 @@ class _MatmulEmitter(_KernelEmitter):
         self._used_tiles: set[int] = set()
         self._operands: tuple[_MatrixWindow, _MatrixWindow, _MatrixWindow] | None = None
 
+    def _helper_symbol(self, role: str) -> str:
+        """File-scope name of one of the engine's helpers, e.g. ``mm_sme_tiles`` or ``mm_sve_pack_b``."""
+        return f"{self._func.name}_{self._engine}_{role}"
+
     @property
     def _tiles_symbol(self) -> str:
-        return f"{self._func.name}_sme_tiles"
+        return self._helper_symbol("tiles")
 
     @property
     def _pack_symbol(self) -> str:
-        return f"{self._func.name}_sme_pack_a"
+        return self._helper_symbol("pack_a")
 
     def _reserved_identifiers(self) -> set[str]:
-        # The SVE kernel's locals are reserved only for that engine, so the
-        # parameter names of SME and portable kernels stay as they were.
+        # The packing engines' entries declare padded_cols and call the
+        # workspace helpers (and the SVE entry svcntw and its B packer). The
+        # helpers' own calls (aligned_alloc, free), their locals and the cache
+        # variable live outside the entry, where a parameter name cannot hide
+        # them.
         engine_names: frozenset[str] = frozenset()
-        if self._engine == MATMUL_ENGINE_SVE:
-            engine_names = _SVE_MATMUL_IDENTIFIERS
-        elif self._engine == MATMUL_ENGINE_SME:
-            # The entry's other local and the workspace helpers it calls. The
-            # helpers' own calls (aligned_alloc, free) and the cache variable
-            # live outside the entry, where a parameter name cannot hide them.
+        if self._engine in (MATMUL_ENGINE_SME, MATMUL_ENGINE_SVE):
             _cache, take, give = self._workspace_symbols
-            engine_names = frozenset(["padded_cols", take, give])
-        return {
-            *_MATMUL_IDENTIFIERS,
-            *engine_names,
-            *_MATMUL_HEADER_MACROS,
-            self._tiles_symbol,
-            self._pack_symbol,
-            *_C_RESERVED,
-        }
+            engine_names = frozenset(["padded_cols", take, give, self._tiles_symbol, self._pack_symbol])
+        if self._engine == MATMUL_ENGINE_SVE:
+            engine_names |= {"svcntw", self._helper_symbol("pack_b")}
+        return {*_MATMUL_IDENTIFIERS, *engine_names, *_MATMUL_HEADER_MACROS, *_C_RESERVED}
 
     def _parameter_shape(self, param_type: _ir_core.TensorType, name: str) -> list[int]:
         dims = list(param_type.shape)
@@ -1550,7 +1534,9 @@ class _MatmulEmitter(_KernelEmitter):
         self._operands = self._parse()
         lhs, rhs, out = self._operands
         m, n, k = lhs.rows, rhs.cols, lhs.cols
-        # The SME workspace holds A and B padded to whole row and column panels.
+        # The SME and SVE workspaces hold A and B padded to whole row and column
+        # panels: at most _MAX_SME_PANEL_ROWS (SME) or 8 and 2 * 64 (SVE at
+        # 2048 bits) extra rows and columns.
         if (m + n + 2 * _MAX_SME_PANEL_ROWS) * k * 4 >= _MAX_MATMUL_BYTES:
             raise self._error(f"matmul of {m}x{k} and {k}x{n} is too large")
         params = ", ".join(
@@ -1558,10 +1544,11 @@ class _MatmulEmitter(_KernelEmitter):
             f"{self._param_names[param.unique_id]}"
             for param, direction in zip(self._func.params, self._func.param_directions)
         )
-        # Only the SME entry allocates (its packing workspace), so only it can fail.
+        # Only the SME and SVE entries allocate (their packing workspace), so
+        # only they can fail.
         status = (
             "// Returns 0, or 1 when the workspace cannot be allocated."
-            if self._engine == MATMUL_ENGINE_SME
+            if self._engine in (MATMUL_ENGINE_SME, MATMUL_ENGINE_SVE)
             else "// Returns 0; it allocates nothing."
         )
         lines = [
@@ -1617,127 +1604,227 @@ class _MatmulEmitter(_KernelEmitter):
     def _sve_kernel(
         self, params: str, lhs: _MatrixWindow, rhs: _MatrixWindow, out: _MatrixWindow
     ) -> list[str]:
-        """Return a register-blocked, vector-length-agnostic SVE FMLA kernel.
+        """Return a packing entry plus routines that pack A and B and multiply with SVE FMLA.
 
         Let T = ``svcntw()``, the FP32 lanes of one SVE vector, read at run
         time, so with ``vector_bits=None`` one build serves every vector
-        length. The output is computed in blocks of R = _SVE_MATMUL_ROWS rows
-        by 2T columns, whose 2R accumulators stay in Z registers for a whole K
-        block. Every four K steps, the block loads the four A values
-        ``A[i + r][q .. q + 3]`` of each row with one LD1RQW, which repeats
-        them in every 128-bit segment, and per step two vectors of B's row q;
-        each FMLA by element then multiplies a B vector by one of those A
-        values. That is R + 8 loads per 8R FMLA. Columns past N are masked by
-        predicates. M is static, so rows past the last multiple of R get one
-        block emitted for exactly the remaining rows.
+        length, and R = _SVE_MATMUL_ROWS. The output is computed in blocks of R
+        rows by 2T columns, whose 2R accumulators stay in Z registers for a
+        whole K block.
 
-        Loop order: for each 2T-column panel and each K block of at most
-        _SVE_MATMUL_K_BLOCK steps, the B panel stays in L1 while every row
-        block of A streams past it. The first K block starts the accumulators
-        from +0.0 and later ones reload them from C. Storing and reloading an
-        FP32 value is exact, so each output is still the K-ordered chain of
-        fused multiply-adds.
+        Packing. Read in place, the R rows of A are R separate streams and
+        consecutive K steps of a B panel are a row stride apart (4 KiB at
+        N = 1024); the kernel that read them so reached 32-38 GFLOPS at
+        1000^3-1024^3 on the 920F, against 83 for the FMLA probe. So both
+        operands are first copied into a workspace (see _workspace_helpers),
+        which makes every load of the multiply loop contiguous. A comes first,
+        as K-major panels of R rows, ap[i0 * K + q * R + r] = A[i0 + r][q], zero
+        past M, transposed in registers T K steps at a time (see the comments
+        in the generated routine). B follows as K-major panels of 2T columns,
+        bp[j0 * K + q * 2T + c] = B[q][j0 + c], zero past N, copied by vectors.
+
+        Multiply. Per K step the block loads the R values A[i .. i + R)[q] as
+        two LD1RQW (four rows each, repeated in every 128-bit segment) and two
+        vectors of B; each FMLA by element multiplies a B vector by one row's
+        value. That is 4 loads per 2R FMLA. On the 920F this inner loop reached
+        82.6 GFLOPS with the panels in L1, the FMLA probe's rate, where
+        broadcasting A with LD1RW and plain FMLA reached 41-53.
+
+        Blocking, as for the SME engine: K in blocks of _SVE_MATMUL_K_BLOCK
+        steps; within one, A in blocks of _SVE_MATMUL_ROW_PANELS row panels;
+        every B panel of the K block passes the A panels of a row block in
+        turn. The first K block starts the accumulators from +0.0 and later
+        ones reload them from C. Storing and reloading an FP32 value is exact,
+        so each output is still the K-ordered chain of fused multiply-adds.
+        Rows past M (zero in the packed A) are computed but never loaded or
+        stored; columns past N are masked by predicates.
         """
         m, n, k = lhs.rows, rhs.cols, lhs.cols
+        lda, ldb, ldc = lhs.leading_dim, rhs.leading_dim, out.leading_dim
         rows, k_block = _SVE_MATMUL_ROWS, _SVE_MATMUL_K_BLOCK
-        full_rows = m - m % rows
+        block_rows = _SVE_MATMUL_ROW_PANELS * rows  # rows of A per row block
+        _, take, give = self._workspace_symbols
+        pack_a, pack_b, tiles = self._pack_symbol, self._helper_symbol("pack_b"), self._tiles_symbol
+        accumulators = [f"acc{r}_{half}" for r in range(rows) for half in (0, 1)]
+
+        def step(indent: str, q: str, suffix: str) -> list[str]:
+            """One K step of the block: two A quadwords, two B vectors, 2R FMLA by element."""
+            q = q if q == "q" else f"({q})"
+            body = [
+                f"const svfloat32_t a0{suffix} = svld1rq_f32(all, a_panel + {q} * {rows});",
+                f"const svfloat32_t a1{suffix} = svld1rq_f32(all, a_panel + {q} * {rows} + 4);",
+                f"const svfloat32_t b0{suffix} = svld1_f32(all, b_panel + {q} * panel);",
+                f"const svfloat32_t b1{suffix} = svld1_f32(all, b_panel + {q} * panel + t);",
+            ]
+            for r in range(rows):
+                for half in (0, 1):
+                    body.append(
+                        f"acc{r}_{half} = svmla_lane_f32(acc{r}_{half}, "
+                        f"b{half}{suffix}, a{r // 4}{suffix}, {r % 4});"
+                    )
+            return [f"{indent}{line}" for line in body]
+
+        ind = " " * 20
         lines = [
             "#include <arm_sve.h>",
             "#include <stdint.h>",
+            "#include <stdlib.h>",
             "",
-            f"int {self.symbol}({params}) {{",
+            *self._workspace_helpers(),
+            "// a: origin of the A window; ap: the workspace's A panels, which this fills.",
+            f"static __attribute__((noinline)) void {pack_a}(const float* restrict a, float* restrict ap) {{",
             "    const uint64_t t = svcntw();  // FP32 lanes per SVE vector",
+            f"    for (uint64_t i0 = 0; i0 < {m}; i0 += {rows}) {{",
+            f"        float* ap_panel = ap + i0 * {k};",
+            f"        for (uint64_t q0 = 0; q0 < {k}; q0 += t) {{",
+            f"            const svbool_t pk = svwhilelt_b32_u64(q0, {k});",
+            "            // T K steps of each row; a row past M loads as zero, addressed at",
+            "            // row i0 so no pointer leaves the A window.",
+            *(
+                f"            const svfloat32_t r{r} = svld1_f32({m} - i0 > {r} ? pk : svpfalse_b(), "
+                f"a + ({m} - i0 > {r} ? i0 + {r} : i0) * {lda} + q0);"
+                if r
+                else f"            const svfloat32_t r0 = svld1_f32(pk, a + i0 * {lda} + q0);"
+                for r in range(rows)
+            ),
+            "            // Zipping row r with row r + 4 and storing four such vectors as",
+            "            // 4-float structures (ST4W) writes rows 0-3, then rows 4-7, of one",
+            "            // K step after another: ap_panel[q * 8 + r]. The ZIP1 half holds",
+            "            // K steps q0 .. q0 + T/2, the ZIP2 half the next T/2; a structure",
+            "            // is half a K step, so 2 * (K - q0) of them remain in the panel.",
+            f"            const uint64_t live = 2 * ({k} - q0);",
+            "            svst4_f32(svwhilelt_b32_u64(0, live), ap_panel + q0 * 8,",
+            "                      svcreate4_f32(svzip1_f32(r0, r4), svzip1_f32(r1, r5), "
+            "svzip1_f32(r2, r6), svzip1_f32(r3, r7)));",
+            "            // The ZIP2 half starts T structures in. When live <= T that is at or",
+            "            // past the panel's end, possibly past the workspace's, so the store",
+            "            // is skipped: forming that address would be undefined in C even",
+            "            // though an all-false predicate would write nothing.",
+            "            if (live > t) {",
+            "                svst4_f32(svwhilelt_b32_u64(t, live), ap_panel + q0 * 8 + 4 * t,",
+            "                          svcreate4_f32(svzip2_f32(r0, r4), svzip2_f32(r1, r5), "
+            "svzip2_f32(r2, r6), svzip2_f32(r3, r7)));",
+            "            }",
+            "        }",
+            "    }",
+            "}",
+            "",
+            "// b: origin of the B window; bp: the workspace's B panels, which this fills.",
+            f"static __attribute__((noinline)) void {pack_b}(const float* restrict b, float* restrict bp) {{",
+            "    const uint64_t t = svcntw();  // FP32 lanes per SVE vector",
+            "    const uint64_t panel = 2 * t;",
             "    const svbool_t all = svptrue_b32();",
-            f"    for (uint64_t j = 0; j < {n}; j += 2 * t) {{",
+            f"    for (uint64_t j = 0; j < {n}; j += panel) {{",
             f"        const svbool_t pn0 = svwhilelt_b32_u64(j, {n});",
             f"        const svbool_t pn1 = svwhilelt_b32_u64(j + t, {n});",
-            "        // A right half starting at or past N has an all-false predicate;",
-            "        // address it at j so no pointer leaves the B and C windows.",
-            f"        const uint64_t j1 = j + t < {n} ? j + t : j;",
-            f"        for (uint64_t q0 = 0; q0 < {k}; q0 += {k_block}) {{",
-            f"            const uint64_t q1 = q0 + {k_block} < {k} ? q0 + {k_block} : {k};",
-            "            const uint64_t q4 = q0 + (q1 - q0) / 4 * 4;  // end of the 4-step loop",
-        ]
-        if full_rows:
-            lines.append(f"            for (uint64_t i = 0; i < {full_rows}; i += {rows}) {{")
-            lines += self._sve_block(rows, lhs, rhs, out)
-            lines.append("            }")
-        if m % rows:
-            lines += ["            {", f"                const uint64_t i = {full_rows};"]
-            lines += self._sve_block(m % rows, lhs, rhs, out)
-            lines.append("            }")
-        return [*lines, "        }", "    }", "    return 0;", "}"]
-
-    @staticmethod
-    def _sve_block(count: int, lhs: _MatrixWindow, rhs: _MatrixWindow, out: _MatrixWindow) -> list[str]:
-        """Return the statements computing rows [i, i + count) x columns [j, j + 2T) for K steps [q0, q1).
-
-        ``acc<r>_0`` and ``acc<r>_1`` hold the left and right vector of row r.
-        Each FMLA adds one product to every lane, so the lanes of a row follow
-        their own outputs' K order exactly as the portable loop does.
-        """
-        rows = range(count)
-        a, b, c = lhs.pointer(), rhs.pointer(), out.pointer()
-        lda, ldb, ldc = lhs.leading_dim, rhs.leading_dim, out.leading_dim
-        accumulators = [f"acc{r}_{half}" for r in rows for half in (0, 1)]
-        body = [
-            *(f"const float* a{r} = {a} + (i + {r}) * {lda};" for r in rows),
-            *(f"float* c{r} = {c} + (i + {r}) * {ldc};" for r in rows),
-            f"svfloat32_t {', '.join(accumulators)};",
-            "if (q0 == 0) {",
-            *(f"    {acc} = svdup_n_f32(0.0f);" for acc in accumulators),
-            "} else {",
-            *(
-                line
-                for r in rows
-                for line in (
-                    f"    acc{r}_0 = svld1_f32(pn0, c{r} + j);",
-                    f"    acc{r}_1 = svld1_f32(pn1, c{r} + j1);",
-                )
-            ),
+            "        // The right half is addressed by the intrinsic, one vector past the",
+            "        // left; when it starts at or past N its predicate is all false and",
+            "        // nothing is read. (Selecting an address inside the window instead,",
+            "        // j + t < N ? j + t : j, crashes BiSheng Clang 19.1.7 at -O3 once",
+            "        // this loop is fully unrolled, e.g. for 9x37x5.)",
+            f"        float* bp_panel = bp + j * {k};",
+            f"        for (uint64_t q = 0; q < {k}; ++q) {{",
+            f"            svst1_f32(all, bp_panel + q * panel, svld1_f32(pn0, b + q * {ldb} + j));",
+            "            svst1_f32(all, bp_panel + q * panel + t, "
+            f"svld1_vnum_f32(pn1, b + q * {ldb} + j, 1));",
+            "        }",
+            "    }",
             "}",
-            "uint64_t q = q0;",
-            "for (; q < q4; q += 4) {",
-            *(f"    const svfloat32_t aq{r} = svld1rq_f32(all, a{r} + q);" for r in rows),
+            "",
+            "// ap: the workspace, A panels then B panels; c: origin of the C window.",
+            f"static __attribute__((noinline)) void {tiles}(const float* restrict ap, float* restrict c) {{",
+            "    const uint64_t t = svcntw();  // FP32 lanes per SVE vector",
+            "    const uint64_t panel = 2 * t;",
+            "    const svbool_t all = svptrue_b32();",
+            "    // B's column panels follow A's row panels in the workspace.",
+            f"    const float* bp = ap + {(m + rows - 1) // rows * rows * k};",
+            f"    for (uint64_t q0 = 0; q0 < {k}; q0 += {k_block}) {{",
+            f"        const uint64_t q1 = q0 + {k_block} < {k} ? q0 + {k_block} : {k};",
+            "        const uint64_t q4 = q0 + (q1 - q0) / 4 * 4;  // end of the 4-step rounds",
+            f"        for (uint64_t i0 = 0; i0 < {m}; i0 += {block_rows}) {{",
+            f"            const uint64_t i1 = i0 + {block_rows} < {m} ? i0 + {block_rows} : {m};",
+            f"            for (uint64_t j = 0; j < {n}; j += panel) {{",
+            f"                const svbool_t pn0 = svwhilelt_b32_u64(j, {n});",
+            f"                const svbool_t pn1 = svwhilelt_b32_u64(j + t, {n});",
+            f"                const uint64_t j1 = j + t < {n} ? j + t : j;  // stays in the C window",
+            f"                const float* b_panel = bp + j * {k};",
+            f"                for (uint64_t i = i0; i < i1; i += {rows}) {{",
+            f"{ind}const float* a_panel = ap + i * {k};",
+            f"{ind}const uint64_t rows = {m} - i < {rows} ? {m} - i : {rows};  // rows of C in this block",
+            f"{ind}svfloat32_t {', '.join(accumulators)};",
+            f"{ind}if (q0 == 0) {{",
+            *(f"{ind}    {acc} = svdup_n_f32(0.0f);" for acc in accumulators),
+            f"{ind}}} else {{  // continue the chains the previous K block stored",
         ]
-        for step in range(4):
-            body += [
-                f"    const svfloat32_t b0_{step} = svld1_f32(pn0, {b} + (q + {step}) * {ldb} + j);",
-                f"    const svfloat32_t b1_{step} = svld1_f32(pn1, {b} + (q + {step}) * {ldb} + j1);",
+        for r in range(rows):
+            load = [
+                f"acc{r}_0 = svld1_f32(pn0, c + (i + {r}) * {ldc} + j);",
+                f"acc{r}_1 = svld1_f32(pn1, c + (i + {r}) * {ldc} + j1);",
             ]
-            for r in rows:
-                body += [
-                    f"    acc{r}_0 = svmla_lane_f32(acc{r}_0, b0_{step}, aq{r}, {step});",
-                    f"    acc{r}_1 = svmla_lane_f32(acc{r}_1, b1_{step}, aq{r}, {step});",
+            if r == 0:  # a block has at least one row
+                lines += [f"{ind}    {line}" for line in load]
+            else:
+                lines += [
+                    f"{ind}    if (rows > {r}) {{",
+                    *(f"{ind}        {line}" for line in load),
+                    f"{ind}    }} else {{",
+                    f"{ind}        acc{r}_0 = svdup_n_f32(0.0f);",
+                    f"{ind}        acc{r}_1 = svdup_n_f32(0.0f);",
+                    f"{ind}    }}",
                 ]
-        body += [
-            "}",
-            "for (; q < q1; ++q) {  // the last K block's steps past a multiple of 4",
-            f"    const svfloat32_t b0 = svld1_f32(pn0, {b} + q * {ldb} + j);",
-            f"    const svfloat32_t b1 = svld1_f32(pn1, {b} + q * {ldb} + j1);",
+        lines += [
+            f"{ind}}}",
+            f"{ind}uint64_t q = q0;",
+            f"{ind}for (; q < q4; q += 4) {{",
         ]
-        for r in rows:
-            body += [
-                f"    acc{r}_0 = svmla_n_f32_x(all, acc{r}_0, b0, a{r}[q]);",
-                f"    acc{r}_1 = svmla_n_f32_x(all, acc{r}_1, b1, a{r}[q]);",
+        for s4 in range(4):
+            lines += step(ind + "    ", f"q + {s4}" if s4 else "q", f"_{s4}")
+        lines += [
+            f"{ind}}}",
+            f"{ind}for (; q < q1; ++q) {{  // the K block's steps past a multiple of 4",
+            *step(ind + "    ", "q", ""),
+            f"{ind}}}",
+        ]
+        for r in range(rows):
+            store = [
+                f"svst1_f32(pn0, c + (i + {r}) * {ldc} + j, acc{r}_0);",
+                f"svst1_f32(pn1, c + (i + {r}) * {ldc} + j1, acc{r}_1);",
             ]
-        body += [
+            if r == 0:
+                lines += [f"{ind}{line}" for line in store]
+            else:
+                lines += [f"{ind}if (rows > {r}) {{", *(f"{ind}    {line}" for line in store), f"{ind}}}"]
+        lines += [
+            "                }",
+            "            }",
+            "        }",
+            "    }",
             "}",
-            *(
-                line
-                for r in rows
-                for line in (f"svst1_f32(pn0, c{r} + j, acc{r}_0);", f"svst1_f32(pn1, c{r} + j1, acc{r}_1);")
-            ),
+            "",
+            f"int {self.symbol}({params}) {{",
+            f"    // A row panel spans {rows} rows, a B column panel two SVE vectors of columns.",
+            "    const uint64_t panel = 2 * svcntw();",
+            f"    const uint64_t padded_rows = {(m + rows - 1) // rows * rows};",
+            f"    const uint64_t padded_cols = ({n} + panel - 1) / panel * panel;",
+            f"    float* ap = {take}((padded_rows + padded_cols) * {k});",
+            "    if (ap == NULL) {",
+            "        return 1;",
+            "    }",
+            f"    {pack_a}({lhs.pointer()}, ap);",
+            f"    {pack_b}({rhs.pointer()}, ap + padded_rows * {k});",
+            f"    {tiles}(ap, {out.pointer()});",
+            f"    {give}(ap);",
+            "    return 0;",
+            "}",
         ]
-        return [f"                {line}" for line in body]
+        return lines
 
     @property
     def _workspace_symbols(self) -> tuple[str, str, str]:
-        """File-scope names of the SME workspace cache and its take / give helpers."""
-        name = self._func.name
-        return f"{name}_sme_workspace", f"{name}_sme_take", f"{name}_sme_give"
+        """File-scope names of the engine's workspace cache and its take / give helpers."""
+        return self._helper_symbol("workspace"), self._helper_symbol("take"), self._helper_symbol("give")
 
-    def _sme_workspace(self) -> list[str]:
+    def _workspace_helpers(self) -> list[str]:
         """Return the file-scope cache that keeps one packing workspace between calls.
 
         A block is 64-byte aligned: its first 8 bytes hold its capacity in
@@ -1814,7 +1901,7 @@ class _MatmulEmitter(_KernelEmitter):
 
         The workspace (padded A, then padded B) depends on SVL, which the entry
         reads with RDSVL (``svcntsw``, valid outside streaming mode); it is
-        64-byte aligned and kept between calls (see _sme_workspace). The multiply
+        64-byte aligned and kept between calls (see _workspace_helpers). The multiply
         routine is ``__arm_locally_streaming`` and ``__arm_new("za")``: it keeps the
         ordinary C calling convention, and the compiler emits SMSTART and SMSTOP
         around its body and owns ZA for its duration (committing any caller's
@@ -1831,7 +1918,7 @@ class _MatmulEmitter(_KernelEmitter):
             "#include <stdint.h>",
             "#include <stdlib.h>",
             "",
-            *self._sme_workspace(),
+            *self._workspace_helpers(),
             "// a: origin of the A window; ap: the workspace, whose A panels this fills.",
             '__arm_new("za") __arm_locally_streaming',
             f"static __attribute__((noinline)) void {self._pack_symbol}(const float* a, float* ap) {{",

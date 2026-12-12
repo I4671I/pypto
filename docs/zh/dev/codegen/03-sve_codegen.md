@@ -398,7 +398,7 @@ def matmul_cpu(
 | 引擎 | 选用条件 | 内核 |
 | ---- | -------- | ---- |
 | `sme` | `march` 启用 SME，例如 `SVETargetConfig.sme()` | 用 `FMOPA` 外积在四个 FP32 ZA tile 中累加 |
-| `sve` | `matmul_engine="sve"`，且 `march` 写明 SVE | 寄存器分块的按元素 `FMLA`；`vector_bits=None` 时与向量长度无关 |
+| `sve` | `matmul_engine="sve"`，且 `march` 写明 SVE | 在打包后的 A、B 面板上做按元素 `FMLA`；`vector_bits=None` 时与向量长度无关 |
 | `portable` | 其他目标（`native`、`armv8.2-a+sve`） | 逐行调用 `fmaf` 的循环，由 C 编译器沿 N 向量化 |
 
 默认的 `matmul_engine="auto"` 按表中条件选择 `sme` 或 `portable`，从不选择 `sve`，后者只在显式指定时使用。任一引擎都可以显式指定：`"sme"` 需要启用 SME 的 `march`，`"sve"` 需要写明 SVE 的 `march`。
@@ -467,27 +467,36 @@ SME 矩阵乘法拒绝固定的 `vector_bits`：Clang 也会把 `-msve-vector-bi
 `HWCAP2_SME` 和 `HWCAP2_SME_F32F32`，且调用线程的 `prctl(PR_SME_GET_VL)` 成功；不限定 SVL 取值。
 `@pl.jit` 的 CPU 编译使用本机目标，因此走可移植引擎。
 
-SVE 内核把 8 行 × 两个向量（`2T` 列，`T = VL / 32`）的输出块保存在 16 个 Z 寄存器累加器中。每 4 个
-K 步，它对每一行用一条 `svld1rq_f32`（`LD1RQW`，在每个 128 位段中重复）加载 `A[i + r][q .. q + 3]`
-这 4 个 A 值；每个 K 步加载 B 对应行的两个向量，再用 `svmla_lane_f32`（按元素 `FMLA`）把 B 向量乘以
-其中一个 A 值。不足 4 步的剩余 K 步改用广播标量相乘。列谓词屏蔽超出 `N` 的部分；`M` 是静态的，
-最后一个 8 的倍数之后的行单独生成一个恰好覆盖剩余行的块。对每个 `2T` 列面板，内核把 K 按 256 步分块，
-使 B 面板留在 L1 中，A 的各个行块依次流过；后续 K 块从 C 重新加载部分和，这一步是精确的。A、B 都原地读取，
-因此 SVE 入口不分配内存，总是返回 0。入口用 `svcntw()` 读取向量长度，所以在 `vector_bits=None` 时，
+SVE 内核把 8 行 × 两个向量（`2T` 列，`T = VL / 32`）的输出块保存在 16 个 Z 寄存器累加器中。与 SME 内核
+一样，它先把两个操作数打包进缓存的工作区（先 A 后 B），使乘法循环中的每次加载都连续；原地读取时，A 的
+8 行是 8 条独立的数据流，B 相邻 K 步之间相隔一个行跨度。
+
+| 步骤 | 例程 | 内容 |
+| ---- | ---- | ---- |
+| 打包 A | `mm_sve_pack_a` | 8 行一组的 K 主序面板，`ap[i0 * K + q * 8 + r] = A[i0 + r][q]`，超出 `M` 的行为零。每轮加载 8 行各 `T` 个 K 步，把第 `r` 行与第 `r + 4` 行交织（zip），再把四个这样的向量按 4 个 float 的结构体存储（`ST4W`），于是一个 K 步的 8 个值紧挨着下一个 K 步的 8 个值 |
+| 打包 B | `mm_sve_pack_b` | `2T` 列一组的 K 主序面板，超出 `N` 的列为零，按向量复制 |
+| 乘法 | `mm_sve_tiles` | 每个 K 步两条 `svld1rq_f32`（`LD1RQW`，每条 4 行，在每个 128 位段中重复）和两个 B 向量；每条 `svmla_lane_f32`（按元素 `FMLA`）把一个 B 向量乘以某一行的值。K 按 256 步分块；块内 A 按 16 个行面板分块，K 块中的每个 B 面板依次经过这些行面板。第一个 K 块从零开始，后续 K 块从 C 重新加载部分和，这一步是精确的 |
+
+超出 `M` 的行由零填充参与计算，但从不加载或存储；列谓词屏蔽超出 `N` 的部分。工作区与 SME 内核一样在调用之间
+缓存，因此 SVE 入口在无法分配时也返回 1。各例程都用 `svcntw()` 读取向量长度，所以在 `vector_bits=None` 时，
 同一份产物适用于任意 SVE 长度，例如 256 位的鲲鹏 920F 和 512 位的 LSKP 核：
 
 ```c
-int mm_kernel(const float* restrict a, const float* restrict b, float* restrict c) {
-    const uint64_t t = svcntw();  // FP32 lanes per SVE vector
+static __attribute__((noinline)) void mm_sve_tiles(const float* restrict ap, float* restrict c) {
     ...
-                for (; q < q4; q += 4) {
-                    const svfloat32_t aq0 = svld1rq_f32(all, a0 + q);
-                    ...
-                    const svfloat32_t b0_0 = svld1_f32(pn0, b + (q + 0) * 19 + j);
-                    const svfloat32_t b1_0 = svld1_f32(pn1, b + (q + 0) * 19 + j1);
-                    acc0_0 = svmla_lane_f32(acc0_0, b0_0, aq0, 0);
-                    acc0_1 = svmla_lane_f32(acc0_1, b1_0, aq0, 0);
-                    ...
+                    for (; q < q4; q += 4) {
+                        const svfloat32_t a0_0 = svld1rq_f32(all, a_panel + q * 8);
+                        const svfloat32_t a1_0 = svld1rq_f32(all, a_panel + q * 8 + 4);
+                        const svfloat32_t b0_0 = svld1_f32(all, b_panel + q * panel);
+                        const svfloat32_t b1_0 = svld1_f32(all, b_panel + q * panel + t);
+                        acc0_0 = svmla_lane_f32(acc0_0, b0_0, a0_0, 0);
+                        acc0_1 = svmla_lane_f32(acc0_1, b1_0, a0_0, 0);
+                        ...
+}
+
+int mm_kernel(const float* restrict a, const float* restrict b, float* restrict c) {
+    const uint64_t panel = 2 * svcntw();
+    ...  // take the workspace, call mm_sve_pack_a, mm_sve_pack_b and mm_sve_tiles, give it back
 }
 ```
 
@@ -528,4 +537,4 @@ Linux 报告 `HWCAP_SVE`；若 `vector_bits` 固定，还要求线程向量长�
 
 矩阵乘法测试检查生成的 SME 和可移植源码、窗口偏移、被拒绝的写法以及 SME 能力检查。可移植内核在主机上运行，
 必须与 FP32 FMA 链逐位一致；这些比特由模拟参考（FP64 精确乘积加向奇数舍入的求和）给出。在 SME 主机上把
-`PYPTO_TEST_SME_CC` 设为支持 SME 的 Clang 后，还会在 CPU 提供的 128、256、512 位 SVL 下运行 SME 内核，包括超过 256 步 K 块和四面板行块的形状，以及同一个库在不同 SVL 之间切换调用，缓存的工作区必须随 SVL 变化。在 SVE 主机上，每个形状的一份与向量长度无关的 SVE 内核会在 CPU 提供的 128、256、512 位向量长度下运行，编译器由 `PYPTO_TEST_SVE_CC` 指定（默认 `cc`），结果必须与 FMA 链逐位一致；运行它的线程不调用任何 Torch 内核，因为这些内核可能假定进程默认的向量长度。在编译器支持 SVE 内建函数的任意 AArch64 主机上，内核汇编必须包含按元素 `FMLA`。
+`PYPTO_TEST_SME_CC` 设为支持 SME 的 Clang 后，还会在 CPU 提供的 128、256、512 位 SVL 下运行 SME 内核，包括超过 256 步 K 块和四面板行块的形状，以及同一个库在不同 SVL 之间切换调用，缓存的工作区必须随 SVL 变化。在 SVE 主机上，每个形状的一份与向量长度无关的 SVE 内核会在 CPU 提供的 128、256、512 位向量长度下运行（包括超过 256 步 K 块和 16 面板行块的形状），编译器由 `PYPTO_TEST_SVE_CC` 指定（默认 `cc`），结果必须与 FMA 链逐位一致；运行它的线程不调用任何 Torch 内核，因为这些内核可能假定进程默认的向量长度。在编译器支持 SVE 内建函数的任意 AArch64 主机上，内核汇编必须包含按元素 `FMLA`。
